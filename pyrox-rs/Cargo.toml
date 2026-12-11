@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "pyrox-rt",
+    "pyrox-core",
+    "pyrox-cli",
+]

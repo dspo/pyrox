@@ -1,0 +1,43 @@
+[package]
+name = "pyrox-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pyrox 引擎：Route → Service → Upstream 的分发，含远程转发与嵌入式 Python 调用"
+
+[lib]
+name = "pyrox_core"
+crate-type = ["cdylib", "rlib"]
+
+# 预编译的宿主二进制：纯 Python 工程在 bin 形态下使用，由内核组随 wheel 一起发布。
+[[bin]]
+name = "pyrox-host"
+path = "src/bin/pyrox-host.rs"
+required-features = ["bin"]
+
+[features]
+default = ["bin"]
+# 由业务工程选择开启哪一个；pyrox-core 自身不开启任何 pyo3 特性。
+bin = ["pyo3/auto-initialize"]
+whl = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.30", default-features = false }
+pyrox-rt = { path = "../pyrox-rt" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time", "macros", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+hyper = { version = "1", features = ["client"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http = "1"
+serde_json = "1"
+serde_urlencoded = "0.7"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+arc-swap = "1"
+notify = "9"
+# 链路追踪：tracing 作为门面，tracing-opentelemetry 把 span 交给 opentelemetry 导出。
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+opentelemetry-stdout = "0.33"

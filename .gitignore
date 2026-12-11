@@ -1,0 +1,17 @@
+# Rust
+target/
+**/*.whl
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# 构建产物
+dist/
+
+# 工作区的本地文件
+.pi/
+.DS_Store

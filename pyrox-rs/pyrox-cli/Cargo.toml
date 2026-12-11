@@ -1,0 +1,15 @@
+[package]
+name = "cargo-pyrox"
+version = "0.1.0"
+edition = "2021"
+description = "Pyrox 网关框架的工程脚手架与构建工具：init / serve / build / add-rust / adopt"
+publish = false
+
+[[bin]]
+name = "pyrox"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+
+# 本 crate 独立于 pyrox-core / spike 等兄弟目录，不加入任何上级 workspace。

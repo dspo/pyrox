@@ -1,0 +1,15 @@
+[project]
+name = "pyrox-spike"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+bindings = "pyo3"
+no-default-features = true
+features = ["whl"]
+module-name = "pyrox_spike._native"
+python-source = "python"
