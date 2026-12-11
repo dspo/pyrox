@@ -116,19 +116,28 @@ fn install_host_module(py: Python<'_>) -> PyResult<()> {
 /// 导入完成后，新的配置对象交给上层，由上层构造路由拓扑并替换快照。
 ///
 /// 只清除源文件位于 `app_dir` 或 `config_dir` 下的模块，第三方库保持在缓存中。
+///
+/// 内部会导入模块，因此必须在事件循环线程上调用（例如在 [`run`] 或 [`Runtime::submit`] 的闭包内）；
+/// 在其他线程上直接调用会与 Python 的导入机制死锁。
 pub fn reload_modules(py: Python<'_>, app_dir: &Path, config_dir: &Path, module: &str) -> PyResult<Py<PyAny>> {
     let sys = py.import("sys")?;
     let modules = sys.getattr("modules")?;
     let app_dir = std::fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf()).to_string_lossy().to_string();
     let config_dir = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf()).to_string_lossy().to_string();
     let mut stale: Vec<String> = Vec::new();
+    let app_dir_canon = std::fs::canonicalize(&app_dir).unwrap_or_else(|_| PathBuf::from(&app_dir));
+    let config_dir_canon = std::fs::canonicalize(&config_dir).unwrap_or_else(|_| PathBuf::from(&config_dir));
     for (name, mod_obj) in modules.cast::<pyo3::types::PyDict>()?.iter() {
         let Ok(file) = mod_obj.getattr("__file__") else { continue };
         if file.is_none() {
             continue;
         }
         let file: String = file.extract()?;
-        if file.starts_with(&app_dir) || file.starts_with(&config_dir) {
+        // macOS 等平台上 /tmp 等目录是符号链接，__file__ 可能是规范化后的路径，
+        // 与配置目录的字面值不一致；两边都规范化后再比较。
+        let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        let file_canon = canon(&file);
+        if file_canon.starts_with(&app_dir_canon) || file_canon.starts_with(&config_dir_canon) {
             stale.push(name.extract()?);
         }
     }
@@ -136,6 +145,11 @@ pub fn reload_modules(py: Python<'_>, app_dir: &Path, config_dir: &Path, module:
     for name in &stale {
         modules.del_item(name)?;
     }
+    // 让 importlib 的缓存失效，否则重新导入可能仍读到旧内容；仅删除 sys.modules 条目不够。
+    // FileFinder 按目录 mtime 判断是否变化，同一秒内修改文件时 mtime 不变，必须清除 importer cache。
+    py.import("importlib")?.call_method0("invalidate_caches")?;
+    let cache: &Bound<'_, PyAny> = &sys.getattr("path_importer_cache")?;
+    cache.call_method0("clear")?;
     eprintln!("[config] 已清除 {count} 个项目模块的缓存，重新导入 {module}");
     let m = PyModule::import(py, module)?;
     Ok(m.unbind().into_any())

@@ -7,15 +7,16 @@
 //! 这些测试不修改 `sys.path` / `sys.modules`（模块用 `PyModule::from_code` 定义，不经导入系统），
 //! 可以并行运行。
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::PyTypeInfo;
-use pyrox_rt::{run, PyCallable};
+use pyrox_rt::{run, PyCallable, Runtime};
 
-use common::{empty_args, init_interpreter, module_from_source};
+use common::{cleanup, empty_args, init_interpreter, module_from_source, one_none_arg, temp_dir};
 
 /// 在事件循环上构造 `PyCallable` 的辅助函数：`module` 是模块名，`src` 是模块源码，`name` 是其中的函数名。
 fn callable(py: Python<'_>, module: &str, src: &str, name: &str) -> PyResult<PyCallable> {
@@ -62,7 +63,6 @@ def sync_fn(req):
 "#;
 
 /// `PyCallable::new` 对不可调用对象（如一个整数）返回错误。
-#[test]
 fn new_rejects_non_callable() {
     init_interpreter();
     Python::attach(|py| {
@@ -86,7 +86,6 @@ fn new_rejects_non_callable() {
 }
 
 /// `PyCallable::new` 接受 async 函数、普通函数与 lambda。
-#[test]
 fn new_accepts_callables() {
     init_interpreter();
     Python::attach(|py| {
@@ -105,7 +104,6 @@ fn new_accepts_callables() {
 }
 
 /// `param_is_request` 对第一个参数名为 `req` 的函数返回 true，对其他名称返回 false。
-#[test]
 fn param_is_request_detects_req_parameter() {
     init_interpreter();
     Python::attach(|py| {
@@ -131,7 +129,6 @@ fn param_is_request_detects_req_parameter() {
 }
 
 /// 通过 `call_with_context` 调用一个 async 函数并取得返回值。
-#[test]
 fn call_with_context_returns_value() {
     init_interpreter();
     let echoed: String = Python::attach(|py| {
@@ -148,16 +145,16 @@ fn call_with_context_returns_value() {
 
 /// `call_with_context_pyerr` 在 Python 抛出异常时返回原始的 PyErr，
 /// 且 `err.matches(py, ValueError)` 为 true。
-#[test]
 fn call_with_context_pyerr_preserves_exception() {
     init_interpreter();
     let err: PyErr = Python::attach(|py| {
         run(py, async {
             let c = Python::attach(|py| callable(py, "py_boom", HANDLERS, "boom"))?;
-            match c.call_with_context_pyerr(Python::attach(empty_args), vec![]).await {
-                // 调用成功则无法检查异常，让 run 返回一个 PyErr 使测试失败。
+            // boom(req) 需要一个位置参数；handler 抛出的 ValueError 应原样返回。
+            let args = Python::attach(one_none_arg);
+            match c.call_with_context_pyerr(args, vec![]).await {
                 Ok(_) => Err(pyo3::exceptions::PyAssertionError::new_err("handler 抛出异常，应返回 Err")),
-                Err(e) => Err(e),
+                Err(e) => Ok(e),
             }
         })
     })
@@ -174,13 +171,12 @@ fn call_with_context_pyerr_preserves_exception() {
 }
 
 /// `call_with_context` 在 Python 抛出异常时返回字符串错误，其中包含异常信息。
-#[test]
 fn call_with_context_reports_error_as_string() {
     init_interpreter();
     let err: String = Python::attach(|py| {
         run(py, async {
             let c = Python::attach(|py| callable(py, "py_boom_str", HANDLERS, "boom"))?;
-            match c.call_with_context(Python::attach(empty_args), vec![]).await {
+            match c.call_with_context(Python::attach(one_none_arg), vec![]).await {
                 Ok(_) => panic!("handler 抛出异常，应返回 Err"),
                 Err(e) => Ok(e),
             }
@@ -192,7 +188,6 @@ fn call_with_context_reports_error_as_string() {
 
 /// 上下文隔离：`call_with_context` 的第二个参数写入本次调用的上下文，
 /// Python 侧通过 `pyrox_host.REQUEST_CONTEXT.get()` 读到；不同调用之间互不影响。
-#[test]
 fn call_with_context_passes_values_to_python() {
     init_interpreter();
     let (a, b, c_none): (String, String, String) = Python::attach(|py| {
@@ -226,7 +221,6 @@ fn call_with_context_passes_values_to_python() {
 }
 
 /// 传入多个键值对时，Python 侧能读到完整的字典。
-#[test]
 fn call_with_context_passes_multiple_values() {
     init_interpreter();
     let got: std::collections::BTreeMap<String, String> = Python::attach(|py| {
@@ -247,7 +241,6 @@ fn call_with_context_passes_multiple_values() {
 }
 
 /// 上下文在并发调用之间隔离：每个调用读到自己的值，互不串扰。
-#[test]
 fn call_with_context_is_isolated_between_calls() {
     init_interpreter();
     let out: Vec<(usize, String)> = Python::attach(|py| {
@@ -284,7 +277,6 @@ fn call_with_context_is_isolated_between_calls() {
 }
 
 /// `call_with_context_pyerr` 与 `call_with_context` 行为一致：成功时返回结果，并传入上下文。
-#[test]
 fn call_with_context_pyerr_passes_context_on_success() {
     init_interpreter();
     let got: Option<String> = Python::attach(|py| {
@@ -300,7 +292,6 @@ fn call_with_context_pyerr_passes_context_on_success() {
 }
 
 /// `call`（不带上上下文）也能调用 async 函数并取回结果。
-#[test]
 fn call_returns_value_without_context() {
     init_interpreter();
     let echoed: i64 = Python::attach(|py| {
@@ -313,4 +304,31 @@ fn call_returns_value_without_context() {
     })
     .unwrap();
     assert_eq!(echoed, 7);
+}
+
+/// 所有断言在一个事件循环内顺序执行。
+/// 实测在 `cargo test` 的测试框架下，反复创建事件循环后导入模块会死锁；
+/// 同样的代码在独立进程中运行正常，因此测试按生产环境的路径组织：一个进程、一个事件循环。
+/// 所有断言在一个进程内顺序执行；每个子函数在自己的 run 内执行 Python 代码。
+fn main() -> Result<(), pyo3::PyErr> {
+    init_interpreter();
+    // PyCallable 的上下文通道依赖宿主模块 pyrox_host，它由 Runtime::new 注入。
+    let app_dir = temp_dir("python-all");
+    let dir = app_dir.clone();
+    Python::attach(|py| run(py, async move {
+        Python::attach(|py| -> PyResult<()> { Runtime::new(py, &dir, &[])?; Ok(()) })
+    })).expect("注入宿主模块应成功");
+    cleanup(&app_dir);
+    new_rejects_non_callable();
+    new_accepts_callables();
+    param_is_request_detects_req_parameter();
+    call_with_context_returns_value();
+    call_with_context_pyerr_preserves_exception();
+    call_with_context_reports_error_as_string();
+    call_with_context_passes_values_to_python();
+    call_with_context_passes_multiple_values();
+    call_with_context_is_isolated_between_calls();
+    call_with_context_pyerr_passes_context_on_success();
+    call_returns_value_without_context();
+    Ok(())
 }

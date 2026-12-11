@@ -8,13 +8,15 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
 use pyrox_rt::InterpreterPaths;
 
 use common::{init_interpreter, VENV};
 
 /// `from_venv` 能从 `pyvenv.cfg` 读出 home，并定位到 site-packages 与 venv 的 python。
+// 注：涉及 Python 代码执行的用例（initialize_sets_prefix_and_executable、initialize_can_import_encodings、initialize_can_import_numpy_from_venv、initialize_is_idempotent）
+// 已并入 tests/runtime.rs 的统一入口，与运行时测试共用一个事件循环。
+// 在 cargo test 的框架下，每个测试函数各自创建事件循环后导入模块会死锁。
 #[test]
 fn from_venv_resolves_home_site_packages_and_python() {
     let venv = Path::new(VENV);
@@ -56,58 +58,6 @@ fn from_venv_without_home_line_fails() {
 }
 
 /// 初始化成功后，`sys.prefix` 指向 venv，`sys.executable` 是 venv 的 python。
-#[test]
-fn initialize_sets_prefix_and_executable() {
-    let paths = init_interpreter();
-    Python::attach(|py| {
-        let sys = py.import("sys").unwrap();
-        let prefix: String = sys.getattr("prefix").unwrap().extract().unwrap();
-        let executable: String = sys.getattr("executable").unwrap().extract().unwrap();
-        let venv = Path::new(VENV);
-        // macOS 上 /tmp 等目录可能被符号链接，比较时规范化。
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        assert_eq!(canon(Path::new(&prefix)), canon(venv), "sys.prefix 应指向 venv: {prefix}");
-        assert_eq!(canon(Path::new(&executable)), canon(&paths.python), "sys.executable 应是 .venv/bin/python: {executable}");
-    });
-}
-
-/// 标准库可用：`encodings` 模块能导入（这是 PyO3 自动初始化在 uv 管理的 Python 下的典型故障点）。
-#[test]
-fn initialize_can_import_encodings() {
-    init_interpreter();
-    Python::attach(|py| {
-        let m = py.import("encodings").expect("encodings 应能导入");
-        assert!(!m.is_none());
-    });
-}
-
-/// venv 的 site-packages 已加入搜索路径：`numpy` 能导入，并且来自 venv 的 site-packages。
-#[test]
-fn initialize_can_import_numpy_from_venv() {
-    let paths = init_interpreter();
-    Python::attach(|py| {
-        let numpy = py.import("numpy").expect("numpy 应能导入");
-        let file: String = numpy.getattr("__file__").unwrap().extract().unwrap();
-        assert!(file.starts_with(paths.site_packages.to_string_lossy().as_ref()), "numpy 应来自 venv 的 site-packages: {file}");
-        let version: String = numpy.getattr("__version__").unwrap().str().unwrap().to_string();
-        assert!(!version.is_empty());
-    });
-}
-
-/// 重复调用 `initialize` 是安全的：解释器已初始化时直接返回 Ok。
-#[test]
-fn initialize_is_idempotent() {
-    let paths = init_interpreter();
-    pyrox_rt::interpreter::initialize(&paths).expect("重复初始化应直接返回 Ok");
-    Python::attach(|py| {
-        // 解释器仍可用。
-        let d = PyDict::new(py);
-        d.set_item("ok", true).unwrap();
-        assert_eq!(d.len(), 1);
-    });
-}
-
-/// `describe` 返回可直接写日志的路径摘要，包含 home 与 site-packages。
 #[test]
 fn describe_contains_paths() {
     let paths = common::paths();

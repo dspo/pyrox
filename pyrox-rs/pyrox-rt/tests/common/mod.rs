@@ -52,6 +52,13 @@ pub fn module_from_source<'py>(py: Python<'py>, name: &str, src: &str) -> PyResu
     PyModule::from_code(py, &std::ffi::CString::new(src)?, &std::ffi::CString::new(file)?, &std::ffi::CString::new(name)?)
 }
 
+/// 构造一个只含 None 的位置参数列表，供需要一个参数的 handler 使用。
+pub fn one_none_arg(py: Python<'_>) -> Py<PyAny> {
+    let list = PyList::empty(py);
+    list.append(py.None()).expect("append None");
+    list.unbind().into_any()
+}
+
 /// 构造一个空的 Python 列表，作为 handler 的位置参数（`PyCallable::call*` 要求参数是列表）。
 pub fn empty_args(py: Python<'_>) -> Py<PyAny> {
     PyList::empty(py).unbind().into_any()
