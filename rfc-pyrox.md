@@ -186,7 +186,8 @@ Pyrox 项目有三种形态，相邻形态之间可以双向迁移：
 - 加载过程必须提交到事件循环线程执行（见 2.2 节第 4 条），提交时使用 `into_future_with_locals`，它直接向指定的事件循环提交协程。
 - 引擎在初始化解释器时禁用字节码缓存写入：热更新会反复导入项目模块，缓存没有收益，它的写入还会触发文件监听。
 - 监听开始后的最初 500ms 内忽略文件事件，避免启动期的首次导入触发一次多余的重新加载。
-- `persistent_state` 由引擎注入的宿主模块 `pyrox_host` 提供，它不参与热更新。
+- `persistent_state` 由引擎注入的宿主模块 `pyrox_host`提供，它不参与热更新。
+- 重新导入前必须同时做三件事，缺一不可：按规范化后的路径清除 `sys.modules` 中的项目模块；调用 `importlib.invalidate_caches()`；清除 `sys.path_importer_cache`。仅删除 `sys.modules` 条目时，`importlib` 的文件缓存仍会返回旧内容。路径比较必须先规范化：macOS 等平台上 `/tmp` 是 `/private/tmp` 的符号链接，字面值比较会匹配失败，导致模块不被清除、热更新静默不生效，这一缺陷由单元测试发现。
 
 ### 4.3 跨语言数据通道：三层结构化投递
 
@@ -386,6 +387,8 @@ CLI 是同一份 Rust 程序，两个安装入口：`cargo install cargo-pyrox` 
 | `run` 与 `run_until_complete` | 事件循环的驱动入口。`run` 新建事件循环并占用当前线程，bin 形态使用它；`run_until_complete` 驱动调用方传入的事件循环，whl 形态使用它 |
 | `reload_modules` | 清理项目模块的缓存并重新导入配置模块，返回新的配置对象；路由拓扑的构造与快照替换由上层完成 |
 | `future_into_py` | 把 Rust future 转换为 Python 的 awaitable，供 `Request` 对象的异步方法使用 |
+
+运行时的测试以独立进程运行（`cargo run -p pyrox-rt --features bin --example runtime_tests`），不放在 `cargo test` 中。实测在测试框架下，同一进程内反复创建事件循环后导入模块会死锁，而同样的代码在独立进程中正常，这与运行时"一个进程一个事件循环"的设计一致。解释器路径解析这类不涉及 Python 的测试仍留在 `cargo test` 中。
 
 热更新中的职责划分：`ArcSwap` 保存的路由快照属于上层；运行时只负责与 Python 有关的部分，即清理缓存与重新导入。信号处理器的注册也属于上层，运行时在重新导入之后把控制权交还上层，由上层决定是否重新注册。
 
