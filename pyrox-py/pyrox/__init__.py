@@ -34,6 +34,7 @@ from pyrox.depends import (
     client_ip,
     depends,
     header,
+    state,
     trace_id,
 )
 from pyrox.http import JSONResponse, RedirectResponse, Response
@@ -42,6 +43,7 @@ from pyrox.signature import (
     MissingParameter,
     ParameterError,
     Request,
+    HTTPError,
     SignatureError,
     ValidationError,
     compile_handler,
@@ -87,7 +89,9 @@ __all__ = [
     "ValidationError",
     "InvalidParameter",
     "MissingParameter",
+    "HTTPError",
     "SignatureError",
+    "state",
     # 链路追踪
     "current_span_id",
     "current_trace_id",

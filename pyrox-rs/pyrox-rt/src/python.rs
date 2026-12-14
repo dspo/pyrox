@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt, PyList, PyModule, PyString, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple};
 use pyo3_async_runtimes::tokio;
 use pyo3_async_runtimes::TaskLocals;
 
@@ -160,6 +160,26 @@ impl PyCallable {
             Err(e) => Err(e),
         }
     }
+
+    /// 以一个现成的字典作为请求上下文调用：`context` 直接成为 REQUEST_CONTEXT 的值，
+    /// 可以携带任意 Python 对象（过滤器写入的状态、依赖提取的结果），而不只是字符串。
+    pub async fn call_with_context_dict(&self, args: PyObject, context: Py<PyDict>) -> Result<Py<PyAny>, PyErr> {
+        let func = Python::attach(|py| self.func.clone_ref(py));
+        let locals = self.locals.clone();
+        let fut = tokio::scope((*locals).clone(), async move {
+            Python::attach(|py| -> PyResult<_> {
+                let tuple: Bound<PyTuple> = args.bind(py).cast::<PyList>()?.to_tuple();
+                let coro = func.bind(py).call(tuple, None)?;
+                let per_call = locals_with_dict(py, &locals, context.bind(py))?;
+                Ok(pyo3_async_runtimes::into_future_with_locals(&per_call, coro)?)
+            })
+        })
+        .await;
+        match fut {
+            Ok(f) => f.await,
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// 基于基础上下文构造一份新的 TaskLocals，其中写入了指定的键值对。
@@ -219,3 +239,19 @@ impl<'a> Arg<'a> {
     }
 }
 
+
+/// 与 [`locals_with_values`] 相同，但直接使用给定的字典作为 REQUEST_CONTEXT 的值。
+/// 字典可以携带任意 Python 对象（过滤器写入的状态、依赖提取的结果），而不只是字符串。
+fn locals_with_dict(py: Python<'_>, base: &TaskLocals, context: &Bound<'_, PyDict>) -> PyResult<TaskLocals> {
+    let dict: Py<PyDict> = context.clone().unbind();
+    let var: Py<PyAny> = py.import("pyrox_host")?.getattr("REQUEST_CONTEXT")?.unbind();
+    let contextvars = py.import("contextvars")?;
+    let ctx = contextvars.call_method0("copy_context")?;
+    let setter = pyo3::types::PyCFunction::new_closure(py, None, None, move |args, _| {
+        let py = args.py();
+        var.bind(py).call_method1("set", (dict.bind(py),))?;
+        Ok::<_, PyErr>(py.None())
+    })?;
+    ctx.call_method1("run", (setter,))?;
+    Ok(base.clone().with_context(ctx))
+}

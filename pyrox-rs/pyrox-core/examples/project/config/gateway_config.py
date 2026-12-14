@@ -1,7 +1,8 @@
 """示例工程的声明式拓扑。修改本文件或 app/ 下的代码后，引擎会自动重新加载。"""
-from pyrox import Filter, GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
+from pyrox import Filter, GatewayConfig, Node, Route, Service, Upstream, WeightedTarget, get
 
 from app import handlers
+from pyrox import collect_routes
 
 
 remote = Upstream.remote(nodes=[Node(addr="127.0.0.1:8081")])
@@ -30,7 +31,13 @@ canary = Service(targets=[
 ])
 
 CONFIG = GatewayConfig(routes=[
-    Route(path="/api/hello", upstream=hello, filters=[Filter(obj=handlers.HeaderFilter())]),
+    # 装饰器声明的路由
+    *collect_routes(handlers),
+    Route(path="/api/hello", upstream=hello),
+    # 参数获取的三种方式：同一件事的三种写法，见 handlers.py 中的对照。
+    Route(path="/api/params/signature/{tenant_id}", upstream=Upstream.local(handler=handlers.params_by_signature)),
+    Route(path="/api/params/request/{tenant_id}", upstream=Upstream.local(handler=handlers.params_by_request)),
+    Route(path="/api/params/form", methods=["POST"], upstream=Upstream.local(handler=handlers.params_by_form)),
     Route(path="/api/slow", upstream=slow),
     Route(path="/api/state/put/*", upstream=put_state),
     Route(path="/api/state/get/*", upstream=read_state),

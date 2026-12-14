@@ -210,7 +210,11 @@ CONFIG = GatewayConfig(
 )
 ```
 
-`ctx` 是当前请求的上下文：`ctx.headers`、`ctx.query`、`ctx.path_params`、`ctx.state`（同一请求内各阶段共享的可写字典）、`ctx.method`、`ctx.path`。handler 通过 `depends.state("user")` 读取过滤器写入的状态。
+`ctx` 是当前请求的上下文：`ctx.headers`、`ctx.query`、`ctx.path_params`、`ctx.method`、`ctx.path`，以及 `ctx.state`——整个请求生命周期共享的可写字典，与 APISIX 的 `api_ctx` 同构。过滤器在各阶段写入（如认证后 `ctx.state["user"] = ...`），handler 读取：签名绑定用 `user = state("user")`，`ctx: dict` 写法用 `ctx["state"]["user"]`。两者读到的是同一个对象，可以携带任意 Python 对象（数据库连接、模型实例），不需要序列化。
+
+Rust 侧用同一个 `Py<PyDict>` 贯穿请求：它既是过滤器的 `ctx["state"]`，也是 handler 的 `REQUEST_CONTEXT`（签名绑定的依赖从中提取），每请求创建一次，随 request extensions 传递。
+
+handler 的参数获取有三种方式，按接口形态选择：签名绑定（GET / DELETE 等参数简单、或只关心少数参数的接口，首选）；`Request` 对象（同时关心头、体、查询、客户端地址的接口）；`ctx: dict`（以表单为主的接口，少见）。依赖或过滤器需要主动结束时抛 `HTTPError(401, {"error": "未登录"})`，框架转为对应状态码。
 
 `header_filter` 与 `body_filter` 阶段额外接收 `response`：前者可修改 `response.headers`，后者以字节块为单位处理 `response.body`。
 

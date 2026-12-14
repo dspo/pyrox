@@ -215,7 +215,7 @@ impl PyroxService {
         path: &str,
         query: &str,
         path_params: HashMap<String, String>,
-        _ctx_state: Py<PyDict>,
+        ctx_state: Py<PyDict>,
     ) -> Response<Body> {
         let (parts, body) = req.into_parts();
         let traceparent = crate::telemetry::current_traceparent();
@@ -241,13 +241,19 @@ impl PyroxService {
                 Ok(b) => b,
                 Err(e) => return plain(StatusCode::BAD_REQUEST, &format!("读取请求体失败: {e}")),
             };
-            let c = Python::attach(|py| dict_ctx(py, &parts, path, query, &bytes, &path_params));
+            let c = Python::attach(|py| dict_ctx(py, &parts, path, query, &bytes, &path_params, &ctx_state));
             match c {
                 Ok(a) => a,
                 Err(e) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         };
-        let obj = match local.handler.call_with_context_pyerr(args, vec![("traceparent".to_string(), traceparent.unwrap_or_default())]).await {
+        // traceparent 与过滤器的共享状态放进同一个字典：它既是 REQUEST_CONTEXT（签名绑定的依赖
+        // 从这里读），也是 ctx["state"]（ctx 写法的 handler 从这里读）。
+        let context = Python::attach(|py| -> Py<PyDict> {
+            let _ = ctx_state.bind(py).set_item("traceparent", traceparent.unwrap_or_default());
+            ctx_state.clone_ref(py)
+        });
+        let obj = match local.handler.call_with_context_dict(args, context).await {
             Ok(o) => o,
             Err(e) => return parameter_error_response(&e),
         };
@@ -328,8 +334,10 @@ fn parameter_error_response(err: &PyErr) -> Response<Body> {
 
 /// 以字典的形式提供请求数据，兼容已有的 handler 写法。
 /// 解析全部在 Rust 侧完成：查询串与表单体用 serde_urlencoded，JSON 用 serde_json。
-fn dict_ctx(py: Python<'_>, parts: &hyper::http::request::Parts, path: &str, query: &str, bytes: &[u8], path_params: &HashMap<String, String>) -> PyResult<Py<PyAny>> {
+fn dict_ctx(py: Python<'_>, parts: &hyper::http::request::Parts, path: &str, query: &str, bytes: &[u8], path_params: &HashMap<String, String>, state: &Py<PyDict>) -> PyResult<Py<PyAny>> {
     let ctx = PyDict::new(py);
+    // 过滤器在各阶段写入的共享状态，handler 可读；是同一个字典对象。
+    ctx.set_item("state", state.bind(py))?;
     ctx.set_item("method", parts.method.as_str())?;
     ctx.set_item("path", path)?;
     let q = PyDict::new(py);

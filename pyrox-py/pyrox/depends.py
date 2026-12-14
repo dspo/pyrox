@@ -88,6 +88,15 @@ def trace_id() -> DependsMarker:
     return DependsMarker(_extract_trace_id)
 
 
+def state(key: str, default: Any = None) -> DependsMarker:
+    """读取过滤器在请求生命周期中写入的状态：``ctx["state"][key]``。
+
+    过滤器在 rewrite / access 等阶段执行 ``ctx["state"]["user"] = ...``，
+    handler 用 ``user = state("user")`` 取到同一个对象。
+    """
+    return DependsMarker(lambda req, context: context.get(key, default) if context else default)
+
+
 def header(name: str, default: str | None = None) -> DependsMarker:
     """从请求头取值：``req.headers.get(name, default)``，名称大小写不敏感。"""
     return DependsMarker(lambda req, context: req.headers.get(name, default))

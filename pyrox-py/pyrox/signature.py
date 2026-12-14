@@ -46,7 +46,7 @@ import inspect
 import pydantic
 import types
 import typing
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from pyrox.depends import DependsMarker
 from pyrox.http import JSONResponse, Response
@@ -58,17 +58,35 @@ __all__ = [
     "InvalidParameter",
     "MissingParameter",
     "SignatureError",
+    "HTTPError",
     "compile_handler",
     "error_response",
 ]
+
+
+class Headers:
+    """请求头集合：``get(name, default=None)`` 名称大小写不敏感，支持 ``"Name" in headers``。"""
+
+    def get(self, name: str, default: str | None = None) -> str | None: ...
+    def __contains__(self, name: str) -> bool: ...
+
+
+class Body:
+    """请求体，按需读取。重复调用返回相同结果。"""
+
+    async def json(self) -> Any: ...
+    async def form(self) -> dict[str, str]: ...
+    async def bytes(self) -> bytes: ...
 
 
 class Request:
     """handler 的第一个参数：由 Rust 引擎提供的请求代理对象。
 
     这个类**只用于类型注解**，运行期并不会创建它的实例——引擎传入的是 Rust 实现的代理
-    对象，下面列出的属性只是它的接口文档::
+    对象。下面的属性声明既是接口文档，也让 IDE 与类型检查器识别它们。
+    """
 
+    if TYPE_CHECKING:
         method: str                      # 请求方法，例如 "GET"
         path: str                        # 匹配到的请求路径
         query_string: str                # 原始查询字符串
@@ -76,12 +94,9 @@ class Request:
         client_ip: str | None            # 客户端 IP
         content_type: str | None         # Content-Type 头
         query: dict[str, str]            # 已解析的查询参数
-        headers                          # get(name, default=None)，名称大小写不敏感；支持 "Name" in headers
+        headers: Headers                 # get(name, default=None)，名称大小写不敏感；支持 "Name" in headers
         path_params: dict[str, str]      # 路由模式中的路径参数，例如 {"tenant_id": "42"}
-        body                             # await body.json() / await body.form() / await body.bytes()
-
-    不要用 ``isinstance`` 检查它。
-    """
+        body: Body                       # 按需读取：await body.json() / await body.form() / await body.bytes()
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +106,24 @@ class Request:
 
 class ParameterError(Exception):
     """参数提取失败的基类：请求本身有问题，应映射为 4xx，而不是 500。"""
+
+
+class HTTPError(ParameterError):
+    """依赖或过滤器主动以某个状态码结束请求，例如未登录时 401。
+
+    ``detail`` 可以是字符串，也可以是要原样返回 JSON 的字典。
+    """
+
+    def __init__(self, status_code: int, detail: Any = None) -> None:
+        self.status_code = status_code
+        self.detail = detail if detail is not None else http_status_phrase(status_code)
+        super().__init__(str(self.detail))
+
+
+def http_status_phrase(code: int) -> str:
+    import http
+
+    return http.HTTPStatus(code).phrase
 
 
 class ValidationError(ParameterError):
@@ -423,6 +456,9 @@ def error_response(exc: BaseException) -> Response:
 
     其他异常原样抛出。
     """
+    if isinstance(exc, HTTPError):
+        body = exc.detail if isinstance(exc.detail, dict) else {"error": "http_error", "detail": str(exc.detail)}
+        return JSONResponse(body, status_code=exc.status_code)
     if isinstance(exc, ValidationError):
         return JSONResponse({"error": "validation_error", "detail": exc.errors}, status_code=422)
     if isinstance(exc, InvalidParameter):

@@ -64,7 +64,10 @@ async def traced(ctx: dict) -> dict:
 
 
 # ---- 框架能力验证：请求体与自定义响应 ----
-from pyrox import Response, JSONResponse
+from pyrox import Request, Response, JSONResponse, get, state
+import logging
+
+log = logging.getLogger(__name__)
 
 
 async def echo_form(ctx: dict) -> dict:
@@ -174,14 +177,70 @@ async def update_quota(
     }
 
 
-class HeaderFilter:
-    """示例：access 阶段要求请求头带 x-token，log 阶段记录状态。"""
+# ---------------------------------------------------------------------------
+# 参数获取的三种方式。按接口的形态选择：
+#   签名绑定   —— GET / DELETE 等参数简单的接口，或只关心少数几个参数的接口
+#   Request   —— 对请求的多个部分都关心的接口（头、体、查询、客户端地址）
+#   ctx: dict —— 以表单为主的接口，场景较少见
+# ---------------------------------------------------------------------------
+
+
+async def params_by_signature(tenant_id: int, page: int = 1, dry_run: bool = False) -> dict:
+    """签名绑定：路径参数与查询参数按名字、类型自动绑定。类型不符时返回 400。
+
+    适合参数简单的接口：声明即文档，IDE 能补全，类型检查能覆盖。
+    """
+    return {"tenant_id": tenant_id, "page": page, "dry_run": dry_run, "style": "signature"}
+
+
+async def params_by_request(req: Request) -> dict:
+    """Request 对象：手动读取请求的各部分。适合需要同时关心头、体、查询参数的场景。"""
+    body = await req.body.json() if req.content_type and "json" in req.content_type else {}
+    return {
+        "tenant_id": int(req.path_params["tenant_id"]),
+        "page": int(req.query.get("page", "1")),
+        "token": req.headers.get("authorization"),
+        "client_ip": req.client_ip,
+        "body": body,
+        "style": "request",
+    }
+
+
+async def params_by_form(ctx: dict) -> Response:
+    """ctx: dict：以表单为主的接口，直接取解析后的表单字典。场景较少见。
+
+    需要 JSON 或文件上传时，用 Request 的 ``await req.body.form()`` 更清晰。
+    """
+    form = ctx.get("form") or {}
+    return JSONResponse({"name": form.get("name", ""), "qty": int(form.get("qty", "0")), "style": "ctx"})
+
+
+class TokenFilter:
+    """过滤器示例：access 阶段校验请求头，不通过则短路返回 401。
+
+    过滤器按阶段命名方法：rewrite / access / balancer / header_filter / body_filter / log。
+    这里用 access（进 handler 之前）和 log（响应之后）。ctx 是同一请求内各阶段共享的字典。
+    """
+
+    priority = 100
 
     async def access(self, ctx):
         if ctx["headers"].get("x-token") != "secret":
-            from pyrox import JSONResponse
             return JSONResponse({"error": "缺少 token"}, status_code=401)
+        ctx["state"]["user"] = {"id": 7, "name": "token-owner"}  # 写入状态，handler 可读
 
     async def log(self, ctx):
-        with open("/tmp/filter-log.txt", "a") as f:
-            f.write(f"{ctx['path']} {ctx['status']}\n")
+        log.info("filter log: %s %s", ctx["path"], ctx["status"])
+
+
+# 装饰器 + 过滤器：最常见的组合。装饰后的函数仍是普通 async 函数，可以直接调用。
+@get("/api/protected", filters=[TokenFilter()])
+async def protected(page: int = 1, user = state("user")) -> dict:
+    """过滤器写入的状态通过 state("user") 取到，是同一个对象。"""
+    return {"page": page, "user": user, "message": "token 校验通过"}
+
+
+@get("/api/decorated/{name}")
+async def decorated(name: str) -> dict:
+    """装饰器声明的路由：路径参数按签名绑定。"""
+    return {"hello": name, "style": "decorator"}

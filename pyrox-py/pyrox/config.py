@@ -128,6 +128,19 @@ class Filter(BaseModel):
     obj: Any
     priority: int = 0
 
+    @model_validator(mode="before")
+    @classmethod
+    def _wrap_bare_object(cls, value: Any) -> Any:
+        """允许直接写 ``filters=[MyFilter()]``：裸对象自动包装为 Filter(obj=...)。
+        优先级取对象的 priority 属性，没有则为 0。"""
+        if isinstance(value, dict) or hasattr(value, "__pydantic_validator__"):
+            return value
+        if isinstance(value, type):
+            return {"obj": value(), "priority": getattr(value, "priority", 0)}
+        if callable(value) or hasattr(value, "__dict__"):
+            return {"obj": value, "priority": getattr(value, "priority", 0)}
+        return value
+
     @property
     def name(self) -> str:
         return type(self.obj).__name__
