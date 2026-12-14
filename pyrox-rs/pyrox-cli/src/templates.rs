@@ -182,18 +182,21 @@ thiserror = "2"
     )
 }
 
-/// 宿主的 `src/main.rs`：声明 SDK，启动引擎。
-pub fn main_rs() -> &'static str {
-    r#"//! 应用入口：声明 SDK，启动引擎。路由与业务代码在 app/ 下，由 Python 编写。
+    /// 宿主的 `src/main.rs`：声明 SDK，启动引擎。
+    pub fn main_rs(name: &Names) -> String {
+        format!(
+            r#"//! 应用入口：声明 SDK，启动引擎。路由与业务代码在 app/ 下，由 Python 编写。
 
-fn main() {
-    if let Err(e) = pyrox::Engine::from_env().sdk(crate::SDK).run() {
-        eprintln!("{e}");
+fn main() {{
+    if let Err(e) = pyrox::Engine::from_env().sdk({ident}::SDK).run() {{
+        eprintln!("{{e}}");
         std::process::exit(1);
+    }}
+}}
+"#,
+            ident = name.ident
+        )
     }
-}
-"#
-}
 
 /// 宿主的 `src/lib.rs`：转交 SDK crate 的注册信息。
 pub fn lib_rs(name: &Names) -> String {

@@ -73,7 +73,7 @@ pub fn rust_files(names: &Names) -> Vec<(String, String)> {
     let sdk = format!("crates/{}_sdk", names.ident);
     vec![
         ("Cargo.toml".to_string(), templates::cargo_toml(names)),
-        ("src/main.rs".to_string(), templates::main_rs().to_string()),
+        ("src/main.rs".to_string(), templates::main_rs(names)),
         ("src/lib.rs".to_string(), templates::lib_rs(names)),
         (format!("{sdk}/Cargo.toml"), templates::sdk_cargo_toml(names)),
         (format!("{sdk}/pyproject.toml"), templates::sdk_pyproject_toml(names)),
