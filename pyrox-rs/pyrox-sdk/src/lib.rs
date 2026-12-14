@@ -171,6 +171,24 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     }
     std::fs::write(dir.join("__init__.pyi"), stub).expect("写入 .pyi 失败");
 
+    // _native 的存根：IDE 分析 from . import _native 时能知道 _native.Client 的类型。
+    // 没有它，PyCharm 系 IDE 会把 _native.Client 当成 Unknown。
+    let mut native = String::new();
+    native.push_str("\"\"\"编译的扩展模块 _native 的类型存根，由 pyrox_sdk 宏生成。\"\"\"\n\n");
+    native.push_str("from typing import Any\n\nfrom . import _types as _t\n\n\n");
+    native.push_str(&format!("class {}:\n", class_name));
+    for m in plain.iter().copied() {
+        if let Some(sig) = py_signature_native(m, false) {
+            native.push_str(&format!("    {}\n", sig));
+        }
+    }
+    for m in async_fns.iter().copied() {
+        if let Some(sig) = py_signature_native(m, true) {
+            native.push_str(&format!("    {}\n", sig));
+        }
+    }
+    std::fs::write(dir.join("_native.pyi"), native).expect("写入 _native.pyi 失败");
+
     // ---- 运行时包装：真实的 Python 类，方法体调用 .so 中的原生模块 ----
     // 这样 IDE 能跳转、补全、查看文档，而不是 Unknown；运行时只多一次属性查找。
     let mut py = String::new();
@@ -178,18 +196,25 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     py.push_str("from . import _native\n\n__all__ = [\"Client\"]\n\n\n");
     py.push_str(&format!("class {}:\n", class_name));
     py.push_str(&format!("    \"\"\"对应 Rust 的 `{}`。方法实现位于编译的扩展模块 _native 中。\"\"\"\n\n", class_name));
-    py.push_str("    def __init__(self, *args, **kwargs):\n");
-    py.push_str(&format!("        self._native = _native.{}(*args, **kwargs)\n", class_name));
+    // 方法签名写具体参数（与存根一致），IDE 不需要靠 .pyi 补充就能推断。
+    py.push_str("    def __init__(self");
+    for m in plain.iter().copied().filter(|m| m.sig.ident == "new") {
+        py.push_str(&py_params_py(m));
+    }
+    py.push_str("):\n");
+    py.push_str(&format!("        self._native = _native.{}(", class_name));
+    py.push_str(&py_args_list(plain.iter().copied().find(|m| m.sig.ident == "new").map(|m| m.sig.inputs.iter().skip(1).cloned().collect()).unwrap_or_default()));
+    py.push_str(")\n");
     for m in plain.iter().copied().chain(async_fns.iter().copied()) {
         let name = m.sig.ident.to_string();
         if name == "new" { continue; }
         let prefix = if m.sig.asyncness.is_some() { "async " } else { "" };
-        py.push_str(&format!("\n    {}def {}(self, *args, **kwargs):\n", prefix, name));
-        if m.sig.asyncness.is_some() {
-            py.push_str(&format!("        return await self._native.{}(*args, **kwargs)\n", name));
-        } else {
-            py.push_str(&format!("        return self._native.{}(*args, **kwargs)\n", name));
-        }
+        py.push_str(&format!("\n    {}def {}(self", prefix, name));
+        py.push_str(&py_params_py(m));
+        py.push_str("):\n");
+        py.push_str(&format!("        return {}self._native.{}(", if m.sig.asyncness.is_some() { "await " } else { "" }, name));
+        py.push_str(&py_args_list(m.sig.inputs.iter().skip(1).cloned().collect()));
+        py.push_str(")\n");
     }
     std::fs::write(dir.join("__init__.py"), py).expect("写入 .py 失败");
 }
@@ -315,4 +340,44 @@ fn param_name(a: &syn::FnArg) -> String {
 #[proc_macro_derive(PyTypedDict)]
 pub fn py_typed_dict(input: TokenStream) -> TokenStream {
     typed_dict::expand(parse_macro_input!(input as syn::DeriveInput)).into()
+}
+
+/// 生成 Python 包装方法的参数列表（带类型注解，与存根一致）。
+fn py_params_py(m: &syn::ImplItemFn) -> String {
+    let mut out = String::new();
+    for a in m.sig.inputs.iter().skip(1) {
+        if is_self(a) || is_py(a) { continue; }
+        let syn::FnArg::Typed(p) = a else { continue };
+        let name = param_name(a);
+        let ty = typed_dict::py_type(&p.ty);
+        if typed_dict::is_option(&p.ty) {
+            out.push_str(&format!(", {}: {} = None", name, ty));
+        } else {
+            out.push_str(&format!(", {}: {}", name, ty));
+        }
+    }
+    out
+}
+
+/// 生成调用时的实参列表。
+fn py_args_list(inputs: Vec<syn::FnArg>) -> String {
+    let names: Vec<String> = inputs.iter().filter_map(|a| {
+        if is_self(a) || is_py(a) { return None; }
+        Some(param_name(a))
+    }).collect();
+    names.join(", ")
+}
+
+/// _native.pyi 中的签名：类型引用 _types 中的 TypedDict。
+fn py_signature_native(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
+    let name = m.sig.ident.to_string();
+    if name == "new" {
+        return Some(format!("def __init__({}) -> None: ...", [vec!["self".to_string()], py_params_py(m).trim_start_matches(", ").to_string()].concat().join(", ")));
+    }
+    let prefix = if is_async { "async def" } else { "def" };
+    let ret = match &m.sig.output {
+        syn::ReturnType::Type(_, t) => typed_dict::py_type(result_ok_type(t).unwrap_or(t.as_ref())),
+        syn::ReturnType::Default => "None".to_string(),
+    };
+    Some(format!("{} {}(self{}) -> {}: ...", prefix, name, py_params_py(m), ret))
 }
