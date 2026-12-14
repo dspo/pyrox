@@ -70,6 +70,7 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
         p.bounds.push(syn::parse_quote!(serde::Serialize));
         p.bounds.push(syn::parse_quote!(Send));
         p.bounds.push(syn::parse_quote!(Sync));
+        p.bounds.push(syn::parse_quote!('static));
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote::quote! {
