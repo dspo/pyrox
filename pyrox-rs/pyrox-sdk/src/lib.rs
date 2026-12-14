@@ -25,6 +25,8 @@
 //! 返回值需要实现 `pyrox_rt::sdk::IntoPyValue`，错误需要 `Into<PyErr>`（`SdkError` 已实现）。
 //! 同步方法（含 `new`）原样进入 `#[pymethods]`，可以自由使用 PyO3 的类型。
 
+mod typed_dict;
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, ImplItem, ItemImpl, Meta};
@@ -220,4 +222,19 @@ fn param_name(a: &syn::FnArg) -> String {
         },
         syn::FnArg::Receiver(_) => "self".to_string(),
     }
+}
+
+/// 把 Rust 结构体变成 Python 侧的 TypedDict，并实现 `IntoPyValue`。
+///
+/// 用于 Rust → Python 的数据传递（SDK 返回值、回调结构）：数据由 Rust 构造，结构由
+/// Rust 的类型保证，Python 侧不需要运行时验证。TypedDict 零开销，运行时就是 dict。
+/// 存根写入 `python/<module>/_types.pyi`，随 wheel 安装；结构体还需要 `Serialize`。
+///
+/// ```ignore
+/// #[derive(Serialize, PyTypedDict)]
+/// struct Goods { name: String, price: f64, tags: Vec<String>, note: Option<String> }
+/// ```
+#[proc_macro_derive(PyTypedDict)]
+pub fn py_typed_dict(input: TokenStream) -> TokenStream {
+    typed_dict::expand(parse_macro_input!(input as syn::DeriveInput)).into()
 }

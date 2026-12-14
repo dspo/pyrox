@@ -1,0 +1,199 @@
+//! `#[derive(PyTypedDict)]` 的实现细节：类型映射与 `_types.pyi` 的生成。宏入口在 lib.rs。
+//!
+//! 用于 Rust → Python 的数据传递：SDK 方法的返回值、回调的数据结构。数据由 Rust 构造，
+//! 结构由 Rust 的类型系统保证，Python 侧不需要运行时验证——TypedDict 零开销，就是 dict。
+//!
+//! ```ignore
+//! #[derive(PyTypedDict)]
+//! struct Goods {
+//!     /// 商品名称。
+//!     name: String,
+//!     price: f64,
+//!     tags: Vec<String>,
+//!     /// 可选的描述。
+//!     description: Option<String>,
+//! }
+//! ```
+//!
+//! 生成两样东西：
+//! - `python/<module>/_types.pyi` 中的 TypedDict 声明（随 wheel 安装，IDE 据此补全与检查）；
+//! - `IntoPyValue` 实现：经 `serde_json::to_value` 转换，所以结构体还需要 `Serialize`。
+//!
+//! 类型映射：`String→str`、`bool→bool`、整数→`int`、浮点→`float`、`Option<T>→T | None`、
+//! `Vec<T>→list[T]`、`HashMap<String, T>→dict[str, T]`、`serde_json::Value→Any`，
+//! 嵌套的其他 `PyTypedDict` 结构体按名字引用。泛型结构体用 PEP 695 语法（Python 3.14+）。
+
+use syn::{GenericArgument, PathArguments, Type};
+
+/// `#[derive(PyTypedDict)]` 的实现：生成 `_types.pyi` 中的 TypedDict 与 `IntoPyValue`。
+pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    let syn::Data::Struct(data) = &input.data else {
+        return syn::Error::new_spanned(name, "PyTypedDict 只支持结构体").to_compile_error();
+    };
+    let generics = &input.generics;
+    let type_params: Vec<&syn::Ident> = generics.type_params().map(|p| &p.ident).collect();
+    let generic_decl = if type_params.is_empty() { String::new() } else { format!("[{}]", type_params.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")) };
+
+    let mut fields_src = String::new();
+    for f in data.fields.iter() {
+        let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
+        let ftype = py_type(&f.ty);
+        let doc = doc_comment(f);
+        let decl = if is_option(&f.ty) { format!("    {}: NotRequired[{}]", fname, ftype) } else { format!("    {}: {}", fname, ftype) };
+        fields_src.push_str(&format!("    {}\n", decl));
+        if let Some(d) = doc {
+            fields_src.push_str(&format!("    \"\"\"{}\"\"\"\n", d.replace('"', "'")));
+        }
+    }
+
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    let module = module_name(&manifest);
+    let dir = std::path::Path::new(&manifest).join("python").join(&module);
+    std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
+    let path = dir.join("_types.pyi");
+    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+    existing = remove_block(&existing, &name.to_string());
+    let block = format!(
+        "class {}{}(TypedDict):\n    \"\"\"由 PyTypedDict 宏生成，对应 Rust 的 `{}`。\"\"\"\n{}",
+        name, generic_decl, name, fields_src
+    );
+    let mut content = String::from("from typing import Any, NotRequired, TypedDict\n\n");
+    content.push_str(&existing);
+    content.push_str(&block);
+    content.push('\n');
+    std::fs::write(&path, content).expect("写入 _types.pyi 失败");
+
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    quote::quote! {
+        impl #impl_generics pyrox_rt::sdk::IntoPyValue for #name #ty_generics #where_clause {
+            fn into_py<'py>(self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
+                let value = serde_json::to_value(&self).map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+                pyrox_rt::pyjson::json_to_py(py, &value)
+            }
+        }
+    }
+}
+
+/// 从 pyproject.toml 读取 Python 模块名；没有时用目录名。
+pub(crate) fn module_name(manifest: &str) -> String {
+    let pyproject = std::path::Path::new(manifest).join("pyproject.toml");
+    if let Ok(text) = std::fs::read_to_string(&pyproject) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("module-name") {
+                if let Some(v) = rest.split_once('=') {
+                    return v.1.trim().trim_matches('"').to_string();
+                }
+            }
+        }
+    }
+    std::path::Path::new(manifest).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "sdk".into())
+}
+
+/// 删除 _types.pyi 中同名的旧块，避免重复生成。
+pub(crate) fn remove_block(src: &str, name: &str) -> String {
+    let marker = format!("class {}(", name).to_string();
+    let marker_generic = format!("class {}[", name);
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in src.lines() {
+        if line.starts_with(&marker) || line.starts_with(&marker_generic) {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            // 块结束：遇到空行后的顶层语句（不以空格开头）
+            if !line.trim().is_empty() && !line.starts_with(' ') {
+                skipping = false;
+            } else if line.trim().is_empty() {
+                continue;
+            } else {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+pub(crate) fn doc_comment(field: &syn::Field) -> Option<String> {
+    field.attrs.iter().filter(|a| a.path().is_ident("doc")).map(|a| {
+        if let syn::Meta::NameValue(nv) = &a.meta {
+            if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value {
+                return s.value().trim().to_string();
+            }
+        }
+        String::new()
+    }).find(|s| !s.is_empty())
+}
+
+pub(crate) fn is_option(ty: &Type) -> bool {
+    if let Type::Path(p) = ty {
+        if let Some(last) = p.path.segments.last() {
+            return last.ident == "Option";
+        }
+    }
+    false
+}
+
+pub(crate) fn inner_type<'a>(ty: &'a Type) -> Option<&'a Type> {
+    if let Type::Path(p) = ty {
+        if let Some(last) = p.path.segments.last() {
+            if let PathArguments::AngleBracketed(args) = &last.arguments {
+                return args.args.iter().find_map(|a| match a {
+                    GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Rust 类型 → Python 类型注解。
+pub(crate) fn py_type(ty: &Type) -> String {
+    if let Type::Path(p) = ty {
+        let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let full = segs.join("::");
+        let simple = segs.last().cloned().unwrap_or_default();
+        // 基础类型
+        match simple.as_str() {
+            "String" | "str" => return "str".into(),
+            "bool" => return "bool".into(),
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => return "int".into(),
+            "f32" | "f64" => return "float".into(),
+            _ => {}
+        }
+        // 标准库全路径
+        if full == "std::string::String" { return "str".into(); }
+        // Option<T> → T | None
+        if simple == "Option" {
+            let inner = inner_type(ty).map(py_type).unwrap_or_else(|| "Any".into());
+            return format!("{inner} | None");
+        }
+        // Vec<T> → list[T]
+        if simple == "Vec" {
+            let inner = inner_type(ty).map(py_type).unwrap_or_else(|| "Any".into());
+            return format!("list[{inner}]");
+        }
+        // HashMap<String, T> / BTreeMap<String, T> → dict[str, T]
+        if (simple == "HashMap" || simple == "BTreeMap") && p.path.segments.len() >= 2 {
+            let args = p.path.segments.last().unwrap().arguments.clone();
+            if let PathArguments::AngleBracketed(a) = args {
+                let types: Vec<&Type> = a.args.iter().filter_map(|x| match x { GenericArgument::Type(t) => Some(t), _ => None }).collect();
+                if types.len() == 2 {
+                    return format!("dict[{}, {}]", py_type(types[0]), py_type(types[1]));
+                }
+            }
+        }
+        if simple == "Value" && (full.contains("serde_json") || segs.len() == 1) {
+            return "Any".into();
+        }
+        if simple == "DateTime" { return "str".into(); }
+        // 其他类型按名字引用：嵌套的 PyTypedDict / Pydantic 结构体，或泛型参数 T
+        return simple;
+    }
+    "Any".into()
+}
