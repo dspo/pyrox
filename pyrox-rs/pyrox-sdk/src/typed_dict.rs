@@ -61,7 +61,13 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
         name, generic_decl, name, fields_src
     );
     // 文件头每次写入一次；existing 已剥掉旧的文件头。
+    // __all__ 列出所有生成的类型，让 `from ._types import *` 在存根中可用。
+    let mut names: Vec<String> = existing.lines().filter(|l| l.starts_with("class ")).
+        filter_map(|l| l.trim_start_matches("class ").split(|c| c == '(' || c == '[').next().map(str::to_string)).collect();
+    names.push(name.to_string());
+    names.sort(); names.dedup();
     let mut content = String::from("from typing import Any, NotRequired, TypedDict\n\n");
+    content.push_str(&format!("__all__ = [{}]\n\n", names.iter().map(|n| format!("\"{}\"", n)).collect::<Vec<_>>().join(", ")));
     content.push_str(&existing);
     content.push_str(&block);
     content.push('\n');
