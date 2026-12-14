@@ -64,6 +64,13 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
     content.push('\n');
     std::fs::write(&path, content).expect("写入 _types.pyi 失败");
 
+    // 泛型参数需要 Serialize（经 serde_json 中转）与 Send（IntoPyValue 的要求）。
+    let mut generics = generics.clone();
+    for p in generics.type_params_mut() {
+        p.bounds.push(syn::parse_quote!(serde::Serialize));
+        p.bounds.push(syn::parse_quote!(Send));
+        p.bounds.push(syn::parse_quote!(Sync));
+    }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote::quote! {
         impl #impl_generics pyrox_rt::sdk::IntoPyValue for #name #ty_generics #where_clause {
