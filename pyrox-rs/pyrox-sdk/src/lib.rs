@@ -193,7 +193,7 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     // 这样 IDE 能跳转、补全、查看文档，而不是 Unknown；运行时只多一次属性查找。
     let mut py = String::new();
     py.push_str(&format!("\"\"\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n\n", class_name));
-    py.push_str("from . import _native\n\n__all__ = [\"Client\"]\n\n\n");
+    py.push_str(&format!("from . import _native\n\n__all__ = [\"{}\"]\n\n\n", class_name));
     py.push_str(&format!("class {}:\n", class_name));
     py.push_str(&format!("    \"\"\"对应 Rust 的 `{}`。方法实现位于编译的扩展模块 _native 中。\"\"\"\n\n", class_name));
     // 方法签名写具体参数（与存根一致），IDE 不需要靠 .pyi 补充就能推断。
