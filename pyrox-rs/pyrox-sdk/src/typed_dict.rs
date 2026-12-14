@@ -223,5 +223,5 @@ pub(crate) fn py_type(ty: &Type) -> String {
             _ => simple,
         }
     }
-    "Any".into()
+    "Any".to_string()
 }
