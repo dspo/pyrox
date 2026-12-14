@@ -167,6 +167,7 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     // 直接写到 crate 的 python/<module>/ 下：maturin 按 python-source 约定把它随 .so 打包。
     // 不经 OUT_DIR：build.rs 在 rustc 之前运行，那里的文件有先有后，不可靠。
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    eprintln!("PYROX_MANIFEST={} OUT_DIR={:?}", manifest, std::env::var("OUT_DIR"));
     let dir = std::path::Path::new(&manifest).join("python").join(module_name);
     std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
     std::fs::write(dir.join("__init__.pyi"), lines).expect("写入 .pyi 失败");
