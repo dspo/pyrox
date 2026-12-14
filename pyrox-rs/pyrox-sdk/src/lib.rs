@@ -193,13 +193,14 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
             // 用于 Rust 用 String 承载 JSON 这类没有直接对应的情况。
             syn::FnArg::Typed(p) => {
                 let override_ty = p.attrs.iter().find_map(|attr| {
-                    if !attr.path().is_ident("pyrox") { return None; }
-                    attr.parse_args::<syn::Meta>().ok().and_then(|meta| match meta {
-                        syn::Meta::NameValue(nv) if nv.path.is_ident("py_type") => {
+                    // 识别 #[py_type = "..."]（不带路径前缀，避免要求一个真实的属性宏）
+                    if !attr.path().is_ident("py_type") { return None; }
+                    match &attr.meta {
+                        syn::Meta::NameValue(nv) => {
                             if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = nv.value { Some(s.value()) } else { None }
                         }
                         _ => None,
-                    })
+                    }
                 });
                 let ty = override_ty.unwrap_or_else(|| typed_dict::py_type(&p.ty));
                 Some(format!("{}: {}", param_name(a), ty))
