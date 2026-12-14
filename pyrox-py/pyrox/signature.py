@@ -267,7 +267,8 @@ def _resolve_annotations(fn: types.FunctionType) -> dict[str, Any]:
     无法解析的前向引用会整体报错，这时退回到对单个注解求值。
     """
     try:
-        return typing.get_type_hints(fn)
+        # include_extras=True 保留 Annotated[T, ...] 中的 metadata：依赖通常写在 Annotated 里。
+        return typing.get_type_hints(fn, include_extras=True)
     except Exception:
         pass
     resolved: dict[str, Any] = {}
