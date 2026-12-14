@@ -296,6 +296,18 @@ def _is_body(annotation: Any) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel)
 
 
+def _unwrap_annotated(annotation: Any) -> tuple[Any, list[Any]]:
+    """拆开 ``Annotated[T, ...]``：返回 (T, metadata)。不是 Annotated 时 metadata 为空。
+
+    依赖的推荐写法是 ``user: Annotated[User, require_user()]``——类型检查器据此知道
+    ``user`` 是 ``User``，框架从 metadata 中找到 DependsMarker。
+    """
+    if typing.get_origin(annotation) is not typing.Annotated:
+        return annotation, []
+    args = typing.get_args(annotation)
+    return args[0], list(args[1:])
+
+
 def _is_primitive(annotation: Any) -> bool:
     return annotation in _PRIMITIVES
 
@@ -306,14 +318,20 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
     抛出 :class:`SignatureError` 表示签名无法编译。
     """
     has_default = default is not _EMPTY
+    # Annotated[T, marker, ...]：类型是 T，依赖在 metadata 中。
+    annotation, metadata = _unwrap_annotated(annotation)
 
-    # 1. Request 对象
-    if _is_request(annotation) or name == "req":
-        return None
-
-    # 2. 依赖标记
+    # 1. 依赖标记：作为默认值，或作为 Annotated 的 metadata。
+    #    值的类型由依赖保证，注解只用于类型检查；先于 Request 判断，Annotated[Request, dep] 也是依赖。
     if isinstance(default, DependsMarker):
         return _step_depends(default)
+    for meta in metadata:
+        if isinstance(meta, DependsMarker):
+            return _step_depends(meta)
+
+    # 2. Request 对象
+    if _is_request(annotation) or name == "req":
+        return None
 
     # 4. Pydantic 模型（请求体）
     if _is_body(annotation):

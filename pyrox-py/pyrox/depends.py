@@ -12,9 +12,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Generic, TypeVar
 
 __all__ = ["DependsMarker", "auth_subject", "client_ip", "depends", "header", "trace_id"]
+
+
+T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 
 # 提取函数的类型：(req, context) -> 值，或返回 awaitable。
 Extractor = Callable[[Any, dict[str, Any]], Any]
@@ -23,10 +27,12 @@ Extractor = Callable[[Any, dict[str, Any]], Any]
 _TRACE_ID_LEN = 32
 
 
-class DependsMarker:
+class DependsMarker(Generic[T_co]):
     """参数默认值：声明该参数由 ``extractor(req, context)`` 提供。
 
     ``extractor`` 可以是同步函数，也可以是 async 函数（返回 awaitable），框架都会等待。
+    泛型参数是提取到的值的类型，让类型检查器知道 ``user = require_user()`` 中 ``user`` 的类型：
+    写法是 ``user: User = require_user()`` 或 ``user: User = Depends(extract_user)``。
     """
 
     __slots__ = ("extractor",)
@@ -39,8 +45,12 @@ class DependsMarker:
         return f"DependsMarker({name})"
 
 
-def depends(extractor: Extractor) -> DependsMarker:
-    """通用构造：用自定义的 ``extractor(req, context)`` 提供参数值。"""
+def depends(extractor: Extractor) -> DependsMarker[Any]:
+    """通用构造：用自定义的 ``extractor(req, context)`` 提供参数值。
+
+    要让类型检查器知道值的类型，在参数注解上声明：
+    ``async def handler(user: User = depends(extract_user))``。
+    """
     return DependsMarker(extractor)
 
 

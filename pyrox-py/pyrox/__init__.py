@@ -44,6 +44,7 @@ from pyrox.signature import (
     ParameterError,
     Request,
     HTTPError,
+    Headers,
     SignatureError,
     ValidationError,
     compile_handler,
@@ -90,6 +91,7 @@ __all__ = [
     "InvalidParameter",
     "MissingParameter",
     "HTTPError",
+    "Headers",
     "SignatureError",
     "state",
     # 链路追踪

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import asyncio
 import inspect
 import json
@@ -842,3 +844,21 @@ def test_ctx_style_handler_is_left_untouched():
         return tenant_id
 
     assert compile_handler(business_first) is not business_first
+
+
+
+
+def _extract_who(req, context):
+    """模块级依赖函数：Annotated 中的引用必须对模块可见，才能被 get_type_hints 求值。"""
+    return {"id": context["who"]}
+
+
+def test_annotated_dependency_is_recognized():
+    """``user: Annotated[User, depends(fn)]``：依赖在 Annotated 的 metadata 中，类型检查器能识别 user 的类型。"""
+    from pyrox import depends
+
+    async def handler(user: Annotated[dict, depends(_extract_who)]):
+        return user
+
+    # 能编译通过即说明识别了 Annotated 中的依赖；未识别时会因 dict 注解无法归类而抛错。
+    compile_handler(handler)
