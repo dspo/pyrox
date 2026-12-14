@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::{body::Body, http::Request, response::Response, Router};
 use pyo3::prelude::*;
-use pyrox_rt::{InterpreterPaths, Runtime, SdkRegistrar};
+use pyrox_rt::{InterpreterPaths, Runtime, SdkRegistration};
 
 use crate::service::SharedPyroxService;
 use crate::{PyroxService, Topology};
@@ -21,7 +21,7 @@ pub struct Engine {
     /// 包含 `.venv` 的目录，用于定位解释器。
     project_dir: PathBuf,
     /// 业务工程注册的原生 SDK：每个函数把一个模块加入 Python 的模块表。
-    sdks: Vec<(String, SdkRegistrar)>,
+    sdks: Vec<(String, pyrox_rt::SdkRegistrar)>,
     /// 配置来源；设置后由配置驱动拓扑并开启热更新。
     config: Option<crate::config::ConfigSource>,
     /// Python 业务模块所在的目录，会被加入 `sys.path`。
@@ -32,6 +32,13 @@ pub struct Engine {
 
 impl Engine {
     /// `project_dir` 需要包含 `.venv`；`listen` 形如 `127.0.0.1:8080`。
+    /// 以当前目录为项目根、`PYROX_LISTEN`（缺省 127.0.0.1:8080）为监听地址构造引擎。
+    /// 应用入口通常只需要这一行，再链式调用 `.sdk(..)` 与 `.run()`。
+    pub fn from_env() -> Self {
+        let listen = std::env::var("PYROX_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+        Engine::new(".", listen)
+    }
+
     pub fn new(project_dir: impl AsRef<Path>, listen: impl Into<String>) -> Self {
         Engine {
             project_dir: std::fs::canonicalize(project_dir.as_ref()).unwrap_or_else(|_| project_dir.as_ref().to_path_buf()),
@@ -46,8 +53,8 @@ impl Engine {
     /// 注册一个原生 SDK。`registrar` 通常就是 SDK 的 `#[pymodule]` 函数，
     /// 它把模块内容填充进一个新建的模块对象，引擎随后以 `module_name` 把这个对象
     /// 放入 `sys.modules`，业务代码即可 `import <module_name>`。须在 `serve` 之前调用。
-    pub fn sdk(mut self, module_name: impl Into<String>, registrar: SdkRegistrar) -> Self {
-        self.sdks.push((module_name.into(), registrar));
+    pub fn sdk(mut self, sdk: SdkRegistration) -> Self {
+        self.sdks.push((sdk.module_name.to_string(), sdk.registrar));
         self
     }
 
@@ -61,50 +68,10 @@ impl Engine {
     ///
     /// 这些路由优先于 Python 路由匹配。不要在其中设置 `fallback`：引擎会用 Python 服务
     /// 作为兜底，axum 的 `fallback_service` 是替换语义，自带的 fallback 会被静默覆盖。
-    /// 需要提供静态文件时请用 [`Engine::static_dir`]。不要放入业务路由，它们不会随配置热更新。
+    /// 需要提供静态文件时，在 Python 侧用 `Upstream.static` 声明，它与普通路由一样参与匹配。
     pub fn static_route(mut self, router: Router) -> Self {
         self.static_routes = self.static_routes.merge(router);
         self
-    }
-
-    /// 把一个目录作为前端静态资源提供服务：`index.html` 挂在 `prefix` 上，目录中的文件按相对路径提供。
-    ///
-    /// 用显式路由而不是 `ServeDir` 的 fallback，这样未命中的路径才会落到 Python 路由。
-    /// `index.html` 不存在时什么也不做，只提供 API，便于先开发后端。
-    pub fn static_dir(self, dir: impl AsRef<Path>, prefix: impl AsRef<str>) -> Self {
-        let dir = dir.as_ref().to_path_buf();
-        let prefix = prefix.as_ref().trim_end_matches('/');
-        let prefix = if prefix == "/" { "" } else { prefix };
-        if !dir.join("index.html").is_file() {
-            return self;
-        }
-        let index = dir.join("index.html");
-        // axum 要求路径以 "/" 开头；空前缀（如传入 "" 或 "/"）对应根路由。
-        let index_route = if prefix.is_empty() { "/".to_string() } else { prefix.to_string() };
-        let mut router = Router::new().route(&index_route, axum::routing::get_service(tower_http::services::ServeFile::new(&index)));
-        // 目录下的其他文件：递归地按相对路径提供，排除 index.html 本身。
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            for path in files {
-                if path.is_file() && path.file_name().map(|n| n != "index.html").unwrap_or(false) {
-                    let rel = path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                    let route = format!("{prefix}/{rel}");
-                    router = router.route(&route, axum::routing::get_service(tower_http::services::ServeFile::new(&path)));
-                }
-            }
-        }
-        // 子目录（例如 Vite 的 assets/）整体挂载。
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let route = format!("/{name}");
-                    router = router.nest_service(&route, tower_http::services::ServeDir::new(&path));
-                }
-            }
-        }
-        self.static_route(router)
     }
 
     /// 用 Python 声明式配置驱动拓扑，并开启热更新。
@@ -136,9 +103,9 @@ impl Engine {
                 Some(src) => src.load(py)?,
                 None => build(&rt, py)?,
             };
-            Ok((PyroxService::new(topology).shared(), rt))
+            Ok((SharedPyroxService(crate::service::build_service(topology)), rt))
         })?;
-        self.run(service, runtime).await
+        self.serve_loop(service, runtime).await
     }
 
     /// 由 Python 声明式配置驱动拓扑并开启热更新。须先调用 [`Engine::config`]。
@@ -150,7 +117,7 @@ impl Engine {
     }
 
     /// 用已构造好的服务启动监听，处理停止信号；有配置来源时同时开启热更新。
-    async fn run(self, service: SharedPyroxService, runtime: Runtime) -> PyResult<()> {
+    async fn serve_loop(self, service: SharedPyroxService, runtime: Runtime) -> PyResult<()> {
         // 链路追踪：未设置导出器时 span 只存在于进程内，不影响服务。
         if let Err(e) = crate::telemetry::init("pyrox") {
             eprintln!("[telemetry] 初始化导出器失败，链路追踪未开启: {e}");
@@ -161,7 +128,6 @@ impl Engine {
             .static_routes
             // Python 服务作为兜底：静态路由未命中的请求都交给它。
             // 注意 axum 的 fallback_service 是替换语义，静态路由自带的 fallback 会被覆盖；
-            // 需要静态文件服务时请用 [`Engine::static_dir`]，它用显式路由而非 fallback。
             .fallback_service(service)
             // PyroxService 的错误类型是 Infallible，外层路由器不需要状态。
             .with_state(());
@@ -257,4 +223,16 @@ async fn reload_config(
     std::mem::forget(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?);
     std::mem::forget(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?);
     Ok(n)
+}
+
+impl Engine {
+    /// 启动引擎并阻塞到进程被信号终止。这是应用入口唯一需要调用的方法：
+    /// 初始化解释器、加载配置、开始监听，细节全部封装在这里。
+    pub fn run(self) -> Result<(), String> {
+        if let Err(e) = self.init_interpreter() {
+            return Err(e);
+        }
+        pyo3::Python::attach(|py| pyrox_rt::run(py, self.serve_config()))
+            .map_err(|e| e.to_string())
+    }
 }

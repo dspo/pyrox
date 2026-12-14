@@ -1,5 +1,5 @@
 """示例工程的声明式拓扑。修改本文件或 app/ 下的代码后，引擎会自动重新加载。"""
-from pyrox import GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
+from pyrox import Filter, GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
 
 from app import handlers
 
@@ -30,7 +30,7 @@ canary = Service(targets=[
 ])
 
 CONFIG = GatewayConfig(routes=[
-    Route(path="/api/hello", upstream=hello),
+    Route(path="/api/hello", upstream=hello, filters=[Filter(obj=handlers.HeaderFilter())]),
     Route(path="/api/slow", upstream=slow),
     Route(path="/api/state/put/*", upstream=put_state),
     Route(path="/api/state/get/*", upstream=read_state),

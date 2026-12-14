@@ -4,5 +4,5 @@ members = [
     "pyrox-rt",
     "pyrox-core",
     "pyrox-cli",
-    "pyrox-sdk-macros",
+    "pyrox-sdk",
 ]

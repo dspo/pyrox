@@ -1,8 +1,3 @@
-//! PyroxService：按拓扑快照分发请求的 Tower Service。
-//!
-//! 外层的 `axum::Router` 通过 `fallback_service` 挂载它；热更新时用 `replace` 原子替换快照，
-//! 进行中的请求继续持有旧快照直至结束。
-
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -10,43 +5,82 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::body::Body;
-use hyper::http::{header, HeaderValue, Request, Response, StatusCode};
-use tracing::Instrument;
+use axum::extract::{RawPathParams, Request};
+use hyper::http::{header, HeaderValue, Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use tracing::Instrument;
 
-use crate::topology::{PassHost, RemoteCluster, RouteMatch, Topology, Upstream};
+use crate::topology::{Filter, PassHost, RemoteCluster, Route, Topology, Upstream};
 
 type HttpClient = Client<HttpConnector, Body>;
 
+/// Python 子框架：对 Axum 而言，它是挂在 Router 上的 handler。
+///
+/// 路由匹配由 Axum 完成：每条 Python 声明的路由都注册在 [`Snapshot::router`] 上，
+/// 匹配到的 handler 把路由与路径参数交给 [`PyroxService::handle`]，由它执行过滤器、
+/// 做负载均衡、分发到 upstream。热更新时整个 Snapshot 被原子替换。
 pub struct PyroxService {
-    topology: ArcSwap<Topology>,
-    /// 全局共享的上游连接池。
+    snapshots: ArcSwap<Snapshot>,
+}
+
+/// 一代拓扑的完整快照：路由器、拓扑、过滤器链、连接池来自同一时刻。
+struct Snapshot {
+    #[allow(dead_code)]
+    topology: Arc<Topology>,
+    /// 已 `with_state` 的路由器，可直接 oneshot。
+    router: axum::Router,
+    /// 全局过滤器：对所有请求生效，在 Service 与 Route 的过滤器之前执行。
+    global_filters: Vec<Filter>,
     client: HttpClient,
 }
 
+/// 烤进每个端点的状态：handler 据此调用 PyroxService，并拿到与路由器同代的拓扑与路由。
+#[derive(Clone)]
+struct RouteState {
+    svc: Arc<PyroxService>,
+    #[allow(dead_code)] // 评审建议用 HashMap 索引路由时会在 handle 中读取
+    topo: Arc<Topology>,
+    route: Arc<Route>,
+}
+
+/// 构建服务与它的路由器。`global_filters` 对所有请求生效。
+pub fn build_service(topology: Topology) -> Arc<PyroxService> {
+    let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(60)).build(HttpConnector::new());
+    let svc = Arc::new(PyroxService { snapshots: ArcSwap::from_pointee(Snapshot {
+        topology: Arc::new(Topology::default()),
+        router: axum::Router::new(),
+        global_filters: Vec::new(),
+        client,
+    }) });
+    svc.replace(topology);
+    svc
+}
+
 impl PyroxService {
-    pub fn new(topology: Topology) -> Self {
-        let client: HttpClient = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build(HttpConnector::new());
-        PyroxService {
-            topology: ArcSwap::from_pointee(topology),
-            client,
-        }
+    /// 原子替换拓扑快照：重新构建 Axum 路由器并整体换掉。
+    pub fn replace(self: &Arc<Self>, topology: Topology) {
+        let client = self.snapshots.load().client.clone();
+        let global_filters = topology.global_filters.clone();
+        let topo = Arc::new(topology);
+        let router = build_router(&topo, self);
+        self.snapshots.store(Arc::new(Snapshot { topology: topo, router, global_filters, client }));
     }
 
-    /// 原子替换拓扑快照。
-    pub fn replace(&self, topology: Topology) {
-        self.topology.store(Arc::new(topology));
+    /// 当前生效的路由器。外层 Router 以它作为 fallback。
+    pub fn router(&self) -> axum::Router {
+        self.snapshots.load().router.clone()
     }
 
-    /// 处理一个请求。失败路径全部映射为 HTTP 状态码，不向上返回错误。
-    /// 处理一个请求。失败路径全部映射为 HTTP 状态码，不向上返回错误。
-    pub async fn handle(&self, req: Request<Body>) -> Response<Body> {
+    /// 处理一个已匹配的请求。失败路径全部映射为 HTTP 状态码，不向上返回错误。
+    ///
+    /// 请求的生命周期与 APISIX 同构：rewrite → access → balancer → upstream →
+    /// header_filter → body_filter → log。`rewrite` 与 `access` 阶段的过滤器可以返回
+    /// 响应直接结束请求；其余阶段的返回值被忽略。
+    async fn handle(&self, state: RouteState, req: Request<Body>) -> Response<Body> {
         // 链路追踪：延续入站请求携带的 trace，否则开启一条新的 trace。
         let parent = crate::telemetry::extract(req.headers());
         let span = tracing::info_span!(
@@ -58,81 +92,105 @@ impl PyroxService {
         );
         // span 尚未进入，设置父级一定成功。
         let _ = tracing_opentelemetry::OpenTelemetrySpanExt::set_parent(&span, parent);
-        let _guard = span.enter();
-        let topo = self.topology.load();
+        // 注意：不要用 span.enter() 的同步 guard，它会跨越下面的 .await。
+        self.handle_in_span(state, req).instrument(span).await
+    }
+
+    async fn handle_in_span(&self, state: RouteState, req: Request<Body>) -> Response<Body> {
+        let RouteState { svc, route, .. } = state;
         let (path, query) = split_uri(req.uri());
-        let (route, m, path_params) = topo.match_route(&path, req.method());
-        let route = match (route, m) {
-            (Some(r), RouteMatch::Yes) => r,
-            (_, RouteMatch::MethodNotAllowed) => return plain(StatusCode::METHOD_NOT_ALLOWED, "error=method_not_allowed"),
-            _ => return plain(StatusCode::NOT_FOUND, "error=no_route_matched"),
-        };
+        let path_params: HashMap<String, String> = req.extensions().get::<HashMap<String, String>>().cloned().unwrap_or_default();
         tracing::info!(route = %route.id, "路由已匹配");
-        let Some(target) = route.service.pick() else {
+        // 先把请求信息提取成可 Send 的形式，过滤器阶段不再借用 req。
+        let req_info: (String, Vec<(String, String)>) = (req.method().to_string(), req.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect());
+
+        // 同一请求内各阶段共享的状态：一个 Python 字典，过滤器写入，handler 可读。
+        let ctx_state: Py<PyDict> = Python::attach(|py| PyDict::new(py).unbind());
+
+        // 过滤器按作用域排序：全局 → Service → Route；同一作用域内按优先级降序。
+        let mut filters: Vec<&Filter> = Vec::new();
+        let snapshot = svc.snapshots.load();
+        filters.extend(snapshot.global_filters.iter());
+        filters.extend(route.service.filters.iter());
+        filters.extend(route.filters.iter());
+
+        // rewrite 与 access 阶段：返回 Some(Response) 时短路。
+        for phase in [Phase::Rewrite, Phase::Access] {
+            for f in &filters {
+                if let Some(resp) = run_filter(f, phase, &ctx_state, (&req_info.0, &req_info.1), &path, &query, &path_params).await {
+                    return resp;
+                }
+            }
+        }
+
+        // balancer 阶段：过滤器可以选择上游节点；未干预时由 Service 加权轮询。
+        // balancer 阶段：当前由 Service 加权轮询选择；过滤器干预负载均衡的接口留待后续接入。
+        let Some(target) = route.service.pick().cloned() else {
             return plain(StatusCode::SERVICE_UNAVAILABLE, "service has no available target");
         };
-        let fut = async {
-            match &*target.upstream {
-                Upstream::Remote(cluster) => self.forward(req, cluster, &path, &query).await,
-                Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params).await,
-            }
+
+        let resp = match &*target.upstream {
+            Upstream::Remote(cluster) => self.forward(req, cluster, &path, &query).await,
+            Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params, Python::attach(|py| ctx_state.clone_ref(py))).await,
+            Upstream::Static(dir) => serve_static(dir, &path).await,
         };
-        // 异步部分用 instrument 绑定到路由 span，子 span 由此挂在它下面。
-        fut.instrument(span.clone()).await
+        let resp = run_header_filters(&filters, &ctx_state, resp).await;
+        run_log_filters(&filters, ctx_state, &resp);
+        resp
     }
 
-    /// 转发到远程节点。连接失败时把该节点标记为不可用，并尝试下一个优先级组。
-    async fn forward(
-        &self,
-        req: Request<Body>,
-        cluster: &RemoteCluster,
-        path: &str,
-        query: &str,
-    ) -> Response<Body> {
-        let span = tracing::info_span!(
-            "pyrox.upstream.remote",
-            otel.kind = "client",
-            otel.name = "pyrox.upstream.remote"
-        );
-        async move {
-            self.forward_inner(req, cluster, path, query).await
-        }
-        .instrument(span)
-        .await
-    }
+  /// 转发到远程节点。连接失败时把该节点标记为不可用，并尝试下一个优先级组。
+  async fn forward(
+      &self,
+      req: Request<Body>,
+      cluster: &RemoteCluster,
+      path: &str,
+      query: &str,
+  ) -> Response<Body> {
+      let span = tracing::info_span!(
+          "pyrox.upstream.remote",
+          otel.kind = "client",
+          otel.name = "pyrox.upstream.remote"
+      );
+      async move {
+          self.forward_inner(req, cluster, path, query).await
+      }
+      .instrument(span)
+      .await
+  }
 
-    async fn forward_inner(
-        &self,
-        req: Request<Body>,
-        cluster: &RemoteCluster,
-        path: &str,
-        query: &str,
-    ) -> Response<Body> {
-        let (parts, body) = req.into_parts();
-        // 请求体是只能消费一次的流；为了在节点失败时能够重试，先把它缓冲起来。
-        let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(e) => return plain(StatusCode::BAD_REQUEST, &e.to_string()),
-        };
-        let mut tried: Vec<String> = Vec::new();
-        loop {
-            let Some(node) = cluster.pick(&tried) else { break };
-            let upstream_req = match build_upstream_request(&parts, Body::from(bytes.clone()), path, query, node.addr.as_str(), cluster) {
-                Ok(r) => r,
-                Err(e) => return plain(StatusCode::BAD_GATEWAY, &e),
-            };
-            let timeout = Duration::from_secs(cluster.timeout_secs.max(1));
-            match tokio::time::timeout(timeout, self.client.request(upstream_req)).await {
-                Ok(Ok(resp)) => return to_axum_response(resp),
-                Ok(Err(e)) => eprintln!("[forward] 节点 {} 失败: {e}", node.addr),
-                Err(_) => eprintln!("[forward] 节点 {} 超时（{}s）", node.addr, cluster.timeout_secs),
-            }
-            tried.push(node.addr.clone());
-        }
-        plain(StatusCode::BAD_GATEWAY, "all upstream nodes failed")
-    }
+  async fn forward_inner(
+      &self,
+      req: Request<Body>,
+      cluster: &RemoteCluster,
+      path: &str,
+      query: &str,
+  ) -> Response<Body> {
+      let (parts, body) = req.into_parts();
+      // 请求体是只能消费一次的流；为了在节点失败时能够重试，先把它缓冲起来。
+      let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+          Ok(b) => b,
+          Err(e) => return plain(StatusCode::BAD_REQUEST, &e.to_string()),
+      };
+      let mut tried: Vec<String> = Vec::new();
+      loop {
+          let Some(node) = cluster.pick(&tried) else { break };
+          let upstream_req = match build_upstream_request(&parts, Body::from(bytes.clone()), path, query, node.addr.as_str(), cluster) {
+              Ok(r) => r,
+              Err(e) => return plain(StatusCode::BAD_GATEWAY, &e),
+          };
+          let timeout = Duration::from_secs(cluster.timeout_secs.max(1));
+          match tokio::time::timeout(timeout, self.snapshots.load().client.request(upstream_req)).await {
+              Ok(Ok(resp)) => return to_axum_response(resp),
+              Ok(Err(e)) => eprintln!("[forward] 节点 {} 失败: {e}", node.addr),
+              Err(_) => eprintln!("[forward] 节点 {} 超时（{}s）", node.addr, cluster.timeout_secs),
+          }
+          tried.push(node.addr.clone());
+      }
+      plain(StatusCode::BAD_GATEWAY, "all upstream nodes failed")
+  }
 
-    /// 调用同进程的 Python handler。
+  /// 调用同进程的 Python handler。
     async fn call_local(
         &self,
         local: &crate::topology::LocalHandler,
@@ -140,13 +198,14 @@ impl PyroxService {
         path: &str,
         query: &str,
         path_params: HashMap<String, String>,
+        ctx_state: Py<PyDict>,
     ) -> Response<Body> {
         let span = tracing::info_span!(
             "pyrox.upstream.local",
             otel.kind = "client",
             otel.name = "pyrox.upstream.local"
         );
-        self.call_local_inner(local, req, path, query, path_params).instrument(span).await
+        self.call_local_inner(local, req, path, query, path_params, ctx_state).instrument(span).await
     }
 
     async fn call_local_inner(
@@ -156,6 +215,7 @@ impl PyroxService {
         path: &str,
         query: &str,
         path_params: HashMap<String, String>,
+        _ctx_state: Py<PyDict>,
     ) -> Response<Body> {
         let (parts, body) = req.into_parts();
         let traceparent = crate::telemetry::current_traceparent();
@@ -317,9 +377,13 @@ impl tower::Service<Request<Body>> for SharedPyroxService {
         std::task::Poll::Ready(Ok(()))
     }
 
+    /// 每次请求取当前生效的路由器并交给它匹配：热更新后自动使用新路由，无需外层同步。
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let svc = self.0.clone();
-        Box::pin(async move { Ok(svc.handle(req).await) })
+        Box::pin(async move {
+            let router = svc.router();
+            Ok(tower::ServiceExt::oneshot(router, req).await.unwrap_or_else(|_| plain(StatusCode::SERVICE_UNAVAILABLE, "error=no_service")))
+        })
     }
 }
 
@@ -384,4 +448,317 @@ fn plain(status: StatusCode, msg: &str) -> Response<Body> {
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(format!("{msg}\n")))
         .unwrap()
+}
+
+/// 提供静态文件：请求路径对应 ``dir`` 下的文件；以 ``/`` 结尾或命中目录时返回其中的 ``index.html``。
+/// 路径中的 ``..`` 会被拒绝，防止访问目录之外的内容。
+async fn serve_static(dir: &crate::topology::StaticDir, path: &str) -> Response<Body> {
+    let decoded = percent_decode(path);
+    if decoded.split('/').any(|seg| seg == "..") {
+        return plain(StatusCode::FORBIDDEN, "error=forbidden");
+    }
+    let rel = decoded.trim_start_matches('/');
+    let mut file = if rel.is_empty() { dir.directory.join("index.html") } else { dir.directory.join(rel) };
+    if path.ends_with('/') || file.is_dir() {
+        file = file.join("index.html");
+    }
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return plain(StatusCode::NOT_FOUND, "error=not_found");
+    };
+    let mime = file.extension().and_then(|e| e.to_str()).and_then(mime_for).unwrap_or("application/octet-stream");
+    match Response::builder().header(header::CONTENT_TYPE, mime).body(Body::from(bytes)) {
+        Ok(resp) => resp,
+        Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "error=internal"),
+    }
+}
+
+fn mime_for(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        _ => return None,
+    })
+}
+
+/// 百分号解码，保留 ``/``。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 把 Python 返回值转为 HTTP 响应。`obj` 是 `pyrox.Response` 时按其 `to_http()` 输出；
+/// 否则按 JSON 处理（与 handler 返回字典的行为一致）。
+fn response_from_py(obj: &Py<PyAny>) -> Response<Body> {
+    let custom = Python::attach(|py| -> PyResult<Option<(i64, Vec<(String, String)>, Vec<u8>)>> {
+        let bound = obj.bind(py);
+        let is_response = bound.get_type().getattr("__name__")?.to_string().contains("Response");
+        if !is_response {
+            return Ok(None);
+        }
+        let triple = bound.call_method0("to_http")?;
+        let status: i64 = triple.get_item(0)?.extract()?;
+        let headers: Vec<(String, String)> = triple
+            .get_item(1)?
+            .cast::<PyDict>()?
+            .iter()
+            .map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?)))
+            .collect::<PyResult<_>>()?;
+        let body: Vec<u8> = triple.get_item(2)?.extract()?;
+        Ok(Some((status, headers, body)))
+    });
+    match custom {
+        Ok(Some((status, headers, body))) => {
+            let mut builder = Response::builder().status(status as u16);
+            for (k, v) in headers {
+                if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                    builder = builder.header(name, val);
+                }
+            }
+            builder.body(Body::from(body)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "error=internal"))
+        }
+        _ => match Python::attach(|py| -> PyResult<String> {
+            let json = py.import("json")?;
+            let s: String = json.call_method1("dumps", (obj.bind(py),))?.extract()?;
+            Ok(s)
+        }) {
+            Ok(json) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(Body::from(json))
+                .unwrap(),
+            Err(e) => parameter_error_response(&e),
+        },
+    }
+}
+
+/// 请求生命周期的阶段，与 APISIX 一致。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Rewrite,
+    Access,
+}
+
+/// 执行一个过滤器在某个阶段的方法。返回 `Some(resp)` 表示请求短路。
+async fn run_filter(
+    f: &Filter,
+    phase: Phase,
+    ctx_state: &Py<PyDict>,
+    req_info: (&str, &[(String, String)]),
+    path: &str,
+    query: &str,
+    path_params: &HashMap<String, String>,
+) -> Option<Response<Body>> {
+    let hook = match phase {
+        Phase::Rewrite => f.hooks.rewrite.as_ref(),
+        Phase::Access => f.hooks.access.as_ref(),
+    }?;
+    let result = call_hook(hook, ctx_state, req_info, path, query, path_params).await;
+    match result {
+        // 返回 None 表示放行；返回其他值则作为响应短路。
+        Ok(obj) => {
+            if Python::attach(|py| obj.is_none(py)) {
+                None
+            } else {
+                Some(response_from_py(&obj))
+            }
+        }
+        Err(e) => Some(parameter_error_response(&e)),
+    }
+}
+
+/// 构造传给过滤器的 ctx 字典：共享状态、请求信息。
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn filter_ctx(
+    py: Python<'_>,
+    ctx_state: &Py<PyDict>,
+    req: Option<(&str, &[(String, String)])>,
+    path: &str,
+    query: &str,
+    path_params: &HashMap<String, String>,
+) -> PyResult<Py<PyAny>> {
+    let ctx = PyDict::new(py);
+    ctx.set_item("state", ctx_state.bind(py))?;
+    ctx.set_item("path", path)?;
+    ctx.set_item("query", query)?;
+    let pp = PyDict::new(py);
+    for (k, v) in path_params {
+        pp.set_item(k, v)?;
+    }
+    ctx.set_item("path_params", pp)?;
+    if let Some((method, headers)) = req {
+        ctx.set_item("method", method)?;
+        let h = PyDict::new(py);
+        for (k, v) in headers {
+            h.set_item(k, v)?;
+        }
+        ctx.set_item("headers", h)?;
+    }
+    let list = PyList::new(py, vec![ctx.into_any()])?;
+    Ok(list.into_any().unbind())
+}
+
+/// 调用过滤器的阶段方法：`hook(ctx)`。
+async fn call_hook(
+    hook: &pyrox_rt::PyCallable,
+    ctx_state: &Py<PyDict>,
+    req_info: (&str, &[(String, String)]),
+    path: &str,
+    query: &str,
+    path_params: &HashMap<String, String>,
+) -> Result<Py<PyAny>, PyErr> {
+    let traceparent = crate::telemetry::current_traceparent().unwrap_or_default();
+    let args = Python::attach(|py| filter_ctx(py, ctx_state, Some(req_info), path, query, path_params))?;
+    hook.call_with_context_pyerr(args, vec![("traceparent".to_string(), traceparent)]).await
+}
+
+/// `header_filter(ctx, response)`：可修改响应头。
+async fn run_header_filters(filters: &[&Filter], ctx_state: &Py<PyDict>, mut resp: Response<Body>) -> Response<Body> {
+    let hooks: Vec<&pyrox_rt::PyCallable> = filters.iter().filter_map(|f| f.hooks.header_filter.as_ref()).collect();
+    if hooks.is_empty() {
+        return resp;
+    }
+    let status = resp.status();
+    let headers: Vec<(String, String)> = resp.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+    for hook in hooks {
+        let args = Python::attach(|py| -> PyResult<Py<PyAny>> {
+            let list = filter_ctx(py, ctx_state, None, "", "", &HashMap::new())?;
+            let ctx = list.bind(py).get_item(0)?;
+            let h = PyDict::new(py);
+            for (k, v) in &headers {
+                h.set_item(k, v)?;
+            }
+            ctx.set_item("response_status", status.as_u16())?;
+            ctx.set_item("response_headers", h)?;
+            Ok(list)
+        });
+        let Ok(args) = args else { continue };
+        let Ok(obj) = hook.call_with_context_pyerr(args, vec![]).await else { continue };
+        // 过滤器返回的 ctx 中若带有 response_headers，用它替换响应头。
+        let new_headers = Python::attach(|py| -> PyResult<Option<Vec<(String, String)>>> {
+            let h = obj.bind(py).get_item("response_headers")?;
+            if h.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(h.cast::<PyDict>()?.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?))).collect::<PyResult<_>>()?))
+        });
+        if let Ok(Some(new_headers)) = new_headers {
+            let headers_mut = resp.headers_mut();
+            headers_mut.clear();
+            for (k, v) in new_headers {
+                if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                    headers_mut.insert(name, val);
+                }
+            }
+        }
+    }
+    resp
+}
+
+/// `log(ctx)`：响应确定后调用，用于审计与统计。异步执行，不阻塞响应。
+fn run_log_filters(filters: &[&Filter], ctx_state: Py<PyDict>, resp: &Response<Body>) {
+    let hooks: Vec<pyrox_rt::PyCallable> = filters.iter().filter_map(|f| f.hooks.log.clone()).collect();
+    if hooks.is_empty() {
+        return;
+    }
+    let status = resp.status().as_u16();
+    tokio::spawn(async move {
+        for hook in hooks {
+            let args = Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = filter_ctx(py, &ctx_state, None, "", "", &HashMap::new())?;
+                let ctx = list.bind(py).get_item(0)?;
+                ctx.set_item("status", status)?;
+                Ok(list)
+            });
+            if let Ok(args) = args {
+                let _ = hook.call_with_context_pyerr(args, vec![]).await;
+            }
+        }
+    });
+}
+
+/// 把 Python 声明的路由逐条注册到 Axum 的 Router 上。
+///
+/// 每条路由的 handler 从 Axum 取路径参数，连同 [`RouteState`] 交给 PyroxService。
+/// `GET` 自动补 `HEAD`（Axum 的 `get()` 如此，`MethodRouter::on` 不会）。
+/// 路径不合法时 Axum 会 panic；调用方在热更新中用 catch_unwind 兜住，保留旧快照。
+fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
+    use axum::routing::MethodRouter;
+    let mut router: axum::Router = axum::Router::new();
+    for route in &topo.routes {
+        let route = Arc::new(route.clone());
+        for path in &route.paths {
+            let axum_path = Topology::axum_path(path);
+            let methods: Vec<axum::http::Method> = route.methods.iter().cloned().collect();
+            // 每个端点：一个真正的 Axum handler，用提取器拿到路径参数后交给 PyroxService。
+            let make = {
+                let state = RouteState { svc: svc.clone(), topo: topo.clone(), route: route.clone() };
+                move || {
+                    let st = state.clone();
+                    async move |raw: RawPathParams, req: Request| dispatch(st, raw, req).await
+                }
+            };
+            let mut mr = MethodRouter::new();
+            if methods.is_empty() {
+                for f in [axum::routing::MethodFilter::GET, axum::routing::MethodFilter::HEAD, axum::routing::MethodFilter::POST, axum::routing::MethodFilter::PUT, axum::routing::MethodFilter::PATCH, axum::routing::MethodFilter::DELETE, axum::routing::MethodFilter::OPTIONS] {
+                    mr = mr.on(f, make());
+                }
+            } else {
+                let filter_for = |m: &axum::http::Method| match *m {
+                    axum::http::Method::GET => Some(axum::routing::MethodFilter::GET),
+                    axum::http::Method::HEAD => Some(axum::routing::MethodFilter::HEAD),
+                    axum::http::Method::POST => Some(axum::routing::MethodFilter::POST),
+                    axum::http::Method::PUT => Some(axum::routing::MethodFilter::PUT),
+                    axum::http::Method::PATCH => Some(axum::routing::MethodFilter::PATCH),
+                    axum::http::Method::DELETE => Some(axum::routing::MethodFilter::DELETE),
+                    axum::http::Method::OPTIONS => Some(axum::routing::MethodFilter::OPTIONS),
+                    _ => None,
+                };
+                for m in &methods {
+                    if let Some(f) = filter_for(m) {
+                        mr = mr.on(f, make());
+                    }
+                }
+                if methods.iter().any(|m| *m == axum::http::Method::GET) && !methods.iter().any(|m| *m == axum::http::Method::HEAD) {
+                    mr = mr.on(axum::routing::MethodFilter::HEAD, make());
+                }
+            }
+            router = router.route(&axum_path, mr);
+        }
+    }
+    router
+}
+
+
+/// 端点的分发：把 Axum 提取的路径参数转成 HashMap 放进 extensions，再调用 PyroxService。
+async fn dispatch(st: RouteState, raw: RawPathParams, req: Request) -> Response<Body> {
+    let params: HashMap<String, String> = raw.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let (mut parts, body) = req.into_parts();
+    parts.extensions.insert(params);
+    let svc = st.svc.clone();
+    svc.handle(st, Request::from_parts(parts, body)).await
 }

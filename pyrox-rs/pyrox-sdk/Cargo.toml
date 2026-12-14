@@ -1,0 +1,16 @@
+[package]
+name = "pyrox"
+version = "0.1.0"
+edition = "2021"
+description = "pyrox 的 derive 宏：把纯 Rust 的 impl 块变成 PyO3 模块，宏路径为 pyrox::sdk"
+
+# 目录名是 pyrox-sdk，包名是 pyrox：SDK crate 依赖 `pyrox`，写宏时用 `#[pyrox::sdk]`，
+# 与 Python 侧的 `pyrox` 包同名，便于记忆。与 pyrox-core、pyrox-rt 是不同的包，不会混淆。
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

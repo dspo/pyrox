@@ -1,4 +1,7 @@
-//! `pyrox_sdk`：把一个纯 Rust 的 `impl` 块变成 PyO3 模块，开发者只写业务逻辑。
+//! `sdk` 与 `class`：把一个纯 Rust 的 `impl` 块变成 PyO3 模块，开发者只写业务逻辑。
+//!
+//! 包名是 `pyrox`（目录名 pyrox-sdk）：SDK crate 依赖 `pyrox`，写宏时用 `#[pyrox::sdk]`，
+//! 与 Python 侧的 `pyrox` 包同名，便于记忆。
 //!
 //! 开发者写：
 //!
@@ -7,7 +10,7 @@
 //! #[derive(Clone)]
 //! struct Client { /* 凭据等字段 */ }
 //!
-//! #[pyrox_sdk(name = "pyrox_meituan")]
+//! #[pyrox::sdk(name = "pyrox_meituan")]
 //! impl Client {
 //!     fn new(apps: &Bound<'_, PyDict>) -> PyResult<Self> { ... }   // 构造函数，原样暴露
 //!
@@ -27,13 +30,13 @@ use quote::quote;
 use syn::{parse_macro_input, ImplItem, ItemImpl, Meta};
 
 #[proc_macro_attribute]
-pub fn pyrox_class(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn class(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as syn::ItemStruct);
     quote! { #[pyo3::pyclass] #item }.into()
 }
 
 #[proc_macro_attribute]
-pub fn pyrox_sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
     let module_name = parse_module_name(&attr);
     let item = parse_macro_input!(item as ItemImpl);
     let self_ty = &item.self_ty;
@@ -78,6 +81,12 @@ pub fn pyrox_sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
             m.add_class::<#self_ty>()?;
             Ok(())
         }
+
+        /// 交给 `Engine::sdk` 的注册信息，开发者不需要接触注册函数。
+        pub const SDK: pyrox_rt::SdkRegistration = pyrox_rt::SdkRegistration {
+            module_name: #module_name,
+            registrar: #module_fn,
+        };
     };
     // 生成类型存根，供 IDE 识别 SDK 接口。
     emit_stub(&module_name, self_ty, &plain_refs, &async_refs);

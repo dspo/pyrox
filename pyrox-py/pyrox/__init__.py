@@ -26,7 +26,8 @@ handler 还可以从这里导入两样东西：
   也会退化为空操作而不会报错。
 """
 
-from pyrox.config import GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
+from pyrox.config import Filter, GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
+from pyrox.decorators import collect_routes, delete, get, patch, post, put, route
 from pyrox.depends import (
     DependsMarker,
     auth_subject,
@@ -61,6 +62,14 @@ __all__ = [
     "GatewayConfig",
     "Node",
     "Route",
+    "Filter",
+    "collect_routes",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "route",
     "Service",
     "Upstream",
     "WeightedTarget",

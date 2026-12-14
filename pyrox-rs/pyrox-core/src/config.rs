@@ -8,8 +8,8 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyModule};
 
-use pyrox_rt::PyCallable;
 use crate::topology::{Node, PassHost, Route, Service, Topology, Upstream};
+use pyrox_rt::PyCallable;
 
 /// 配置模块必须导出的变量名。
 pub const CONFIG_VAR: &str = "CONFIG";
@@ -25,7 +25,7 @@ pub struct ConfigSource {
     pub module: String,
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl ConfigSource {
     /// 重新导入：由底座清理配置模块与业务模块的缓存并重新导入，第三方库不受影响。
@@ -55,13 +55,14 @@ impl ConfigSource {
         let routes = cfg.getattr("routes")?;
         let mut out = Vec::new();
         for route in routes.cast::<PyList>()? {
-            out.push(read_route(py, &route)?);
+            out.push(read_route(py, &route, &self.config_dir)?);
         }
-        Ok(Topology::new(out))
+        let global_filters = read_filters(py, &cfg.getattr("filters")?)?;
+        Ok(Topology::new(out).with_global_filters(global_filters))
     }
 }
 
-fn read_route(py: Python<'_>, route: &Bound<'_, PyAny>) -> PyResult<Route> {
+fn read_route(py: Python<'_>, route: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Route> {
     let mut paths: Vec<String> = route.getattr("paths")?.extract()?;
     let single: Option<String> = route.getattr("path")?.extract()?;
     if let Some(p) = single {
@@ -70,22 +71,26 @@ fn read_route(py: Python<'_>, route: &Bound<'_, PyAny>) -> PyResult<Route> {
     let methods: Vec<String> = route.getattr("methods")?.extract()?;
     let methods: Vec<http::Method> = methods.iter().filter_map(|m| m.parse().ok()).collect();
     let priority: i32 = route.getattr("priority")?.extract()?;
-    let service = read_service(py, &route.getattr("service")?)?;
-    Ok(Route { id: format!("{}#{}", paths.first().cloned().unwrap_or_default(), priority), paths, methods, priority, service: Arc::new(service) })
+    let filters = read_filters(py, &route.getattr("filters")?)?;
+    let service = read_service(py, &route.getattr("service")?, config_dir)?;
+    Ok(Route { id: format!("{}#{}", paths.first().cloned().unwrap_or_default(), priority), paths, methods, priority, filters, service: Arc::new(service) })
 }
 
-fn read_service(py: Python<'_>, service: &Bound<'_, PyAny>) -> PyResult<Service> {
+fn read_service(py: Python<'_>, service: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Service> {
     let targets = service.getattr("targets")?;
     let mut builder = crate::topology::Service::new("from-config");
     for target in targets.cast::<PyList>()? {
         let weight: u32 = target.getattr("weight")?.extract()?;
-        let upstream = read_upstream(py, &target.getattr("upstream")?)?;
+        let upstream = read_upstream(py, &target.getattr("upstream")?, config_dir)?;
         builder = builder.target(upstream, weight);
+    }
+    for f in read_filters(py, &service.getattr("filters")?)? {
+        builder = builder.filter(f);
     }
     Ok(builder.build())
 }
 
-fn read_upstream(py: Python<'_>, upstream: &Bound<'_, PyAny>) -> PyResult<Upstream> {
+fn read_upstream(py: Python<'_>, upstream: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Upstream> {
     let kind: String = upstream.getattr("kind")?.extract()?;
     match kind.as_str() {
         "remote" => {
@@ -105,10 +110,49 @@ fn read_upstream(py: Python<'_>, upstream: &Bound<'_, PyAny>) -> PyResult<Upstre
             };
             Ok(Upstream::remote_with(nodes, pass_host, upstream_host))
         }
+        "static" => {
+            let dir: String = upstream.getattr("directory")?.extract()?;
+            // 相对路径相对于配置目录解析，让配置文件可以写 `Upstream.static("../web/dist")`。
+            let directory = Path::new(&dir);
+            let directory = if directory.is_absolute() { directory.to_path_buf() } else { config_dir.join(directory) };
+            if !directory.is_dir() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!("静态目录不存在: {}", directory.display())));
+            }
+            Ok(Upstream::static_dir(directory))
+        }
         "local" => {
             let handler = upstream.getattr("handler")?;
             Ok(Upstream::local(PyCallable::new(py, handler)?))
         }
         other => Err(pyo3::exceptions::PyValueError::new_err(format!("未知的 Upstream kind: {other}"))),
     }
+}
+
+/// 读取 Python 侧的过滤器列表：每个是 `pyrox.Filter(obj=..., priority=...)`。
+/// 按阶段读取 obj 上的方法，绑定成 PyCallable；没有的方法为 None。
+fn read_filters(py: Python<'_>, filters: &Bound<'_, PyAny>) -> PyResult<Vec<crate::topology::Filter>> {
+    let mut out = Vec::new();
+    for f in filters.cast::<PyList>()? {
+        let obj: Bound<'_, PyAny> = f.getattr("obj")?;
+        let name: String = f.getattr("name")?.extract()?;
+        let priority: i32 = f.getattr("priority")?.extract()?;
+        let mut hooks = crate::topology::PyHooks::default();
+        for (phase, slot) in [
+            ("rewrite", &mut hooks.rewrite as *mut Option<PyCallable>),
+            ("access", &mut hooks.access as *mut Option<PyCallable>),
+            ("balancer", &mut hooks.balancer as *mut Option<PyCallable>),
+            ("header_filter", &mut hooks.header_filter as *mut Option<PyCallable>),
+            ("body_filter", &mut hooks.body_filter as *mut Option<PyCallable>),
+            ("log", &mut hooks.log as *mut Option<PyCallable>),
+        ] {
+            if let Ok(method) = obj.getattr(phase) {
+                if method.is_callable() {
+                    // SAFETY: 每个 slot 指向 hooks 中不同的字段，互不重叠。
+                    unsafe { *slot = Some(PyCallable::new(py, method)?) };
+                }
+            }
+        }
+        out.push(crate::topology::Filter { name, priority, hooks });
+    }
+    Ok(out)
 }

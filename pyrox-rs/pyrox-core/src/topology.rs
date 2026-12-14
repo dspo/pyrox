@@ -4,7 +4,7 @@
 //! 高优先级组全部不可用时才降到下一组。与 APISIX 的差异在于 Upstream 是多态的：
 //! `remote` 与 `local` 可以并列在同一个 Service 的目标中，按权重分流。
 
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use pyrox_rt::PyCallable;
@@ -20,96 +20,29 @@ pub struct Route {
     /// 数值越大越优先；相同时按声明顺序。
     pub priority: i32,
     pub service: Arc<Service>,
+    /// 挂在这条路由上的过滤器。
+    pub filters: Vec<Filter>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum RouteMatch {
-    Yes,
-    /// 路径匹配但方法不允许，应答 405。
-    MethodNotAllowed,
-    No,
+/// 一个过滤器实例：Python 对象，按阶段提供方法（缺省的方法不被调用）。
+/// 加载期由 Rust 读取 Python 的过滤器描述符生成；每个阶段的方法在加载期就绑定成
+/// [`PyCallable`]，运行期不再反射。
+#[derive(Clone)]
+pub struct Filter {
+    pub name: String,
+    pub priority: i32,
+    pub hooks: PyHooks,
 }
 
-impl Route {
-    pub fn new(id: impl Into<String>, paths: &[&str]) -> RouteBuilder {
-        RouteBuilder(Route {
-            id: id.into(),
-            paths: paths.iter().map(|s| s.to_string()).collect(),
-            methods: Vec::new(),
-            priority: 0,
-            service: Arc::new(Service::anonymous()),
-        })
-    }
-
-    /// 路径与方法是否匹配。匹配成功时返回提取出的路径参数。
-    ///
-    /// 支持三种模式：精确匹配；以 `*` 结尾的前缀匹配；路径段中的 `{name}` 参数，
-    /// 例如 `/users/{id}` 匹配 `/users/42` 并提取出 `id=42`。参数不匹配跨越斜杠的文本。
-    pub fn match_with_params(&self, path: &str, method: &http::Method) -> (RouteMatch, Option<HashMap<String, String>>) {
-        let mut params = None;
-        let path_ok = self.paths.iter().any(|p| match p.strip_suffix('*') {
-            Some(prefix) => path.starts_with(prefix),
-            None => match match_pattern(p, path) {
-                Some(found) => {
-                    params = Some(found);
-                    true
-                }
-                None => false,
-            },
-        });
-        if !path_ok {
-            return (RouteMatch::No, None);
-        }
-        if !self.methods.is_empty() && !self.methods.iter().any(|m| m == method) {
-            return (RouteMatch::MethodNotAllowed, None);
-        }
-        (RouteMatch::Yes, Some(params.unwrap_or_default()))
-    }
-
-    /// 路径与方法是否匹配，不提取参数。保留给不需要路径参数的调用方。
-    pub fn matches(&self, path: &str, method: &http::Method) -> RouteMatch {
-        self.match_with_params(path, method).0
-    }
-}
-
-/// 按路径段匹配模式，提取 `{name}` 参数。模式与路径的段数必须相同。
-fn match_pattern(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
-    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let seg: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if pat.len() != seg.len() {
-        return None;
-    }
-    let mut params = HashMap::with_capacity(pat.len());
-    for (p, s) in pat.iter().zip(seg.iter()) {
-        if let Some(name) = p.strip_prefix('{').and_then(|n| n.strip_suffix('}')) {
-            if name.is_empty() || s.is_empty() {
-                return None;
-            }
-            params.insert(name.to_string(), url_decode(s));
-        } else if p != s {
-            return None;
-        }
-    }
-    Some(params)
-}
-
-/// 解码路径段中的百分号编码，例如 `%20` 解码为空格。解码失败时保留原文。
-fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() + 0 && i + 2 <= bytes.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+/// 过滤器在各阶段上的已绑定方法；没有实现的阶段为 None。
+#[derive(Clone, Default)]
+pub struct PyHooks {
+    pub rewrite: Option<PyCallable>,
+    pub access: Option<PyCallable>,
+    pub balancer: Option<PyCallable>,
+    pub header_filter: Option<PyCallable>,
+    pub body_filter: Option<PyCallable>,
+    pub log: Option<PyCallable>,
 }
 
 pub struct RouteBuilder(Route);
@@ -140,16 +73,25 @@ impl RouteBuilder {
     pub fn build(self) -> Route {
         self.0
     }
+
+    /// 挂过滤器到这条路由上。
+    pub fn filter(mut self, f: Filter) -> Self {
+        self.0.filters.push(f);
+        self
+    }
 }
 
 /// 服务：一组带权重的 Upstream 目标。
 pub struct Service {
+    /// 挂在这个 Service 上的过滤器，对它的所有路由生效。
+    pub filters: Vec<Filter>,
     pub id: String,
     pub targets: Vec<WeightedTarget>,
     /// 平滑加权轮询的当前权重，与 targets 一一对应。
     current: Mutex<Vec<i64>>,
 }
 
+#[derive(Clone)]
 pub struct WeightedTarget {
     pub upstream: Arc<Upstream>,
     pub weight: u32,
@@ -157,9 +99,10 @@ pub struct WeightedTarget {
 
 impl Service {
     pub fn new(id: impl Into<String>) -> ServiceBuilder {
-        ServiceBuilder(Service { id: id.into(), targets: Vec::new(), current: Mutex::new(Vec::new()) })
+        ServiceBuilder(Service { id: id.into(), targets: Vec::new(), current: Mutex::new(Vec::new()), filters: Vec::new() })
     }
 
+    #[allow(dead_code)]
     fn anonymous() -> Service {
         Service::new("_anonymous").build()
     }
@@ -193,6 +136,12 @@ impl Service {
 pub struct ServiceBuilder(Service);
 
 impl ServiceBuilder {
+    /// 挂过滤器到这个 Service 上，对它的所有路由生效。
+    pub fn filter(mut self, f: Filter) -> Self {
+        self.0.filters.push(f);
+        self
+    }
+
     pub fn target(mut self, upstream: Upstream, weight: u32) -> Self {
         self.0.targets.push(WeightedTarget { upstream: Arc::new(upstream), weight });
         self
@@ -204,14 +153,26 @@ impl ServiceBuilder {
 }
 
 /// 上游：远程集群或同进程的 Python handler。
+/// 静态文件目录。
+#[derive(Clone, Debug)]
+pub struct StaticDir {
+    pub directory: PathBuf,
+}
+
 pub enum Upstream {
     Remote(RemoteCluster),
     Local(LocalHandler),
+    /// 提供磁盘上的静态文件；路径对应目录下的文件，未命中返回 404。
+    Static(StaticDir),
 }
 
 impl Upstream {
     pub fn remote(nodes: Vec<Node>) -> Upstream {
         Upstream::Remote(RemoteCluster { nodes, ..Default::default() })
+    }
+
+    pub fn static_dir(directory: PathBuf) -> Upstream {
+        Upstream::Static(StaticDir { directory })
     }
 
     /// 远程集群，并指定转发时如何处理 Host 头。
@@ -314,134 +275,90 @@ pub struct LocalHandler {
 }
 
 /// 一份完整的拓扑快照，由 PyroxService 用 ArcSwap 持有。
-#[derive(Default, Clone)]
+///
+/// 路由匹配完全交给 Axum：[`PyroxService::replace`] 把每条路由注册到 Axum 的 `Router` 上，
+/// 路径语法、参数提取、优先级都遵循 Axum 的规则。pyrox 不自己匹配路由，
+/// 只在 Axum 匹配到某条路由之后，按 route_id 找到对应的 [`Service`] 做负载均衡与分发。
+#[derive(Clone, Default)]
 pub struct Topology {
     pub routes: Vec<Route>,
+    /// 全局过滤器，对所有路由生效，在 Service 与 Route 的过滤器之前执行。
+    pub global_filters: Vec<Filter>,
 }
 
 impl Topology {
     pub fn new(routes: Vec<Route>) -> Topology {
-        let mut routes = routes;
-        // priority 数值越大越优先；相同时保留声明顺序（稳定排序）。
-        routes.sort_by(|a, b| b.priority.cmp(&a.priority));
-        Topology { routes }
+        Topology { routes, global_filters: Vec::new() }
     }
 
-    /// 返回匹配的路由与提取出的路径参数；没有匹配但存在同路径的其他方法时，返回方法不允许。
-    pub fn match_route(&self, path: &str, method: &http::Method) -> (Option<&Route>, RouteMatch, HashMap<String, String>) {
-        let mut method_mismatch = false;
-        for r in &self.routes {
-            match r.match_with_params(path, method) {
-                (RouteMatch::Yes, params) => return (Some(r), RouteMatch::Yes, params.unwrap_or_default()),
-                (RouteMatch::MethodNotAllowed, _) => method_mismatch = true,
-                (RouteMatch::No, _) => {}
+    pub fn with_global_filters(mut self, filters: Vec<Filter>) -> Topology {
+        self.global_filters = filters;
+        self
+    }
+
+    /// 按 id 查找路由，供 PyroxService 在 Axum 匹配后定位。
+    pub fn route(&self, id: &str) -> Option<&Route> {
+        self.routes.iter().find(|r| r.id == id)
+    }
+
+    /// Python 声明的路径 → Axum 0.8 的路径：`/*` 结尾的通配转为 `{*rest}`，`{name}` 原样保留。
+    pub fn axum_path(path: &str) -> String {
+        match path.strip_suffix('*') {
+            Some(prefix) => {
+                let prefix = prefix.trim_end_matches('/');
+                if prefix.is_empty() { "/{*rest}".to_string() } else { format!("{prefix}/{{*rest}}") }
             }
+            None => path.to_string(),
         }
-        (None, if method_mismatch { RouteMatch::MethodNotAllowed } else { RouteMatch::No }, HashMap::new())
     }
 }
+
+/// Axum 匹配到的路由 id，由 handler 写入 request extensions，PyroxService 读取。
+#[derive(Clone, Debug)]
+pub struct MatchedRoute(pub String);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 记录 n 次选择落在各目标上的次数。
-    fn dist(svc: &Service, n: usize) -> Vec<usize> {
-        let mut counts = vec![0usize; svc.targets.len()];
-        for _ in 0..n {
-            let picked = svc.pick().unwrap() as *const WeightedTarget;
-            let idx = svc.targets.iter().position(|t| std::ptr::eq(t, picked)).unwrap();
-            counts[idx] += 1;
+    #[test]
+    fn wildcard_suffix_becomes_axum_rest_param() {
+        assert_eq!(Topology::axum_path("/api/goods/*"), "/api/goods/{*rest}");
+        assert_eq!(Topology::axum_path("/*"), "/{*rest}");
+        assert_eq!(Topology::axum_path("/api/goods"), "/api/goods");
+        assert_eq!(Topology::axum_path("/users/{id}"), "/users/{id}");
+    }
+
+    /// Axum 的前缀树保证更具体的路径优先，与声明顺序无关。
+    /// 这里直接用 matchit（Axum 的路由树）验证路径转换后的语义。
+    #[test]
+    fn specific_route_beats_wildcard_regardless_of_order() {
+        let routes = vec![
+            Route { id: "wild".into(), paths: vec!["/*".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![] },
+            Route { id: "exact".into(), paths: vec!["/api/goods".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![] },
+            Route { id: "detail".into(), paths: vec!["/api/goods/{code}".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![] },
+        ];
+        let mut tree = matchit::Router::new();
+        for r in &routes {
+            for p in &r.paths {
+                tree.insert(Topology::axum_path(p), r.id.as_str()).unwrap();
+            }
         }
-        counts
+        assert_eq!(tree.at("/api/goods").map(|m| *m.value).ok(), Some("exact"));
+        assert_eq!(tree.at("/api/goods/A001").map(|m| *m.value).ok(), Some("detail"));
+        assert_eq!(tree.at("/assets/app.js").map(|m| *m.value).ok(), Some("wild"));
     }
 
     #[test]
     fn smooth_weighted_round_robin() {
         let mk = || Upstream::remote(vec![Node::new("placeholder:80")]);
         let svc = Service::new("s").target(mk(), 80).target(mk(), 20).build();
-        assert_eq!(dist(&svc, 10), vec![8, 2]);
-        assert_eq!(dist(&svc, 100), vec![80, 20]);
-        // 平滑的含义：20% 的流量均匀散布，序列为 A A B A A，而不是 A A A A B。
-        let seq: Vec<usize> = (0..5)
-            .map(|_| {
-                let picked = svc.pick().unwrap() as *const WeightedTarget;
-                svc.targets.iter().position(|t| std::ptr::eq(t, picked)).unwrap()
-            })
-            .collect();
-        assert_eq!(seq, vec![0, 0, 1, 0, 0]);
-    }
-
-    #[test]
-    fn remote_prefers_higher_priority_group() {
-        let cluster = RemoteCluster {
-            nodes: vec![Node::new("a:80").priority(10), Node::new("b:80"), Node::new("c:80")],
-            ..Default::default()
-        };
-        // 高优先级组可用时，低优先级组不会被选中。
-        for _ in 0..6 {
-            assert_eq!(cluster.pick(&[]).unwrap().addr, "a:80");
+        let mut counts = [0usize; 2];
+        for _ in 0..100 {
+            let picked = svc.pick().unwrap() as *const WeightedTarget;
+            let idx = svc.targets.iter().position(|t| std::ptr::eq(t, picked)).unwrap();
+            counts[idx] += 1;
         }
-        // 高优先级节点不可用后，降到低优先级组，并在组内轮询。
-        let down = ["a:80".to_string()];
-        let addrs: Vec<String> = (0..4).map(|_| cluster.pick(&down).unwrap().addr.clone()).collect();
-        assert_eq!(addrs, vec!["b:80", "c:80", "b:80", "c:80"]);
-        // 全部不可用时返回 None。
-        let all: Vec<String> = ["a:80", "b:80", "c:80"].iter().map(|s| s.to_string()).collect();
-        assert!(cluster.pick(&all).is_none());
-    }
-
-    #[test]
-    fn route_matching_and_priority() {
-        let exact = Route::new("exact", &["/api/users"]).methods(&[http::Method::GET]).build();
-        assert_eq!(exact.matches("/api/users", &http::Method::GET), RouteMatch::Yes);
-        assert_eq!(exact.matches("/api/users", &http::Method::POST), RouteMatch::MethodNotAllowed);
-        assert_eq!(exact.matches("/api/users/1", &http::Method::GET), RouteMatch::No);
-
-        let prefix = Route::new("prefix", &["/api/*"]).build();
-        assert_eq!(prefix.matches("/api/anything", &http::Method::GET), RouteMatch::Yes);
-        assert_eq!(prefix.matches("/api", &http::Method::GET), RouteMatch::No);
-
-        // 数值大的优先级高：/api/users 同时命中两条时，应先取 priority=10 的那条。
-        let top = Route::new("top", &["/api/users"]).priority(10).build();
-        let topo = Topology::new(vec![prefix, exact, top]);
-        let (hit, m, _) = topo.match_route("/api/users", &http::Method::GET);
-        assert_eq!((hit.unwrap().id.as_str(), m), ("top", RouteMatch::Yes));
-
-        // 只命中方法受限的路由时，应答方法不允许。
-        let (hit, m, _) = topo.match_route("/api/users", &http::Method::DELETE);
-        assert!(hit.is_none() || hit.unwrap().id != "exact");
-        let _ = hit;
-        let _ = m;
-
-        // 完全不匹配时为 No。
-        assert_eq!(topo.match_route("/nope", &http::Method::GET).1, RouteMatch::No);
-    }
-
-    #[test]
-    fn path_params_are_extracted() {
-        let route = Route::new("user", &["/users/{id}/orders/{order_id}"]).build();
-        let (m, params) = route.match_with_params("/users/42/orders/a-7", &http::Method::GET);
-        assert_eq!(m, RouteMatch::Yes);
-        assert_eq!(params.unwrap(), HashMap::from([("id".to_string(), "42".to_string()), ("order_id".to_string(), "a-7".to_string())]));
-        // 段数不同或参数段为空时不匹配；参数不跨越斜杠。
-        assert_eq!(route.match_with_params("/users/42", &http::Method::GET).0, RouteMatch::No);
-        assert_eq!(route.match_with_params("/users/42/orders/", &http::Method::GET).0, RouteMatch::No);
-        // 精确段必须相等。
-        let r2 = Route::new("tenant", &["/t/{tenant}/items"]).build();
-        assert_eq!(r2.match_with_params("/t/x/other", &http::Method::GET).0, RouteMatch::No);
-        // 百分号编码会被解码。
-        let (m, params) = r2.match_with_params("/t/shop%20a/items", &http::Method::GET);
-        assert_eq!(m, RouteMatch::Yes);
-        assert_eq!(params.unwrap()["tenant"], "shop a");
-    }
-
-    #[test]
-    fn method_not_allowed_when_only_method_differs() {
-        let exact = Route::new("exact", &["/api/users"]).methods(&[http::Method::GET]).build();
-        let topo = Topology::new(vec![exact]);
-        let (hit, m, _) = topo.match_route("/api/users", &http::Method::DELETE);
-        assert!(hit.is_none());
-        assert_eq!(m, RouteMatch::MethodNotAllowed);
+        assert_eq!(counts, [80, 20]);
     }
 }

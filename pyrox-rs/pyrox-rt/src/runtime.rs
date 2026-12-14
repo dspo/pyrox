@@ -15,6 +15,14 @@ use pyo3_async_runtimes::TaskLocals;
 /// SDK 的注册函数：接收一个空的模块对象，把 SDK 的内容填进去。
 pub type SdkRegistrar = fn(&Bound<'_, PyModule>) -> PyResult<()>;
 
+/// 一个 SDK 的注册信息：Python 侧的模块名与注册函数。由 `#[pyrox::sdk]` 宏生成，
+/// 开发者把它交给 `Engine::sdk`，不需要接触注册函数的签名。
+#[derive(Clone, Copy)]
+pub struct SdkRegistration {
+    pub module_name: &'static str,
+    pub registrar: SdkRegistrar,
+}
+
 /// 运行时：在事件循环线程上构造，持有事件循环的引用。
 pub struct Runtime {
     /// 事件循环的引用，工作线程调用 Python 时需要它。

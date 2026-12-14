@@ -12,7 +12,8 @@
 from __future__ import annotations
 
 import re
-from typing import Callable, Literal
+from pathlib import Path
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pyrox.signature import compile_handler
@@ -35,9 +36,10 @@ class Node(BaseModel):
 
 
 class Upstream(BaseModel):
-    """流量的最终去向。``remote`` 转发到远端集群，``local`` 调用进程内的 async 函数。"""
+    """流量的最终去向。``remote`` 转发到远端集群，``local`` 调用进程内的 async 函数，
+    ``static`` 提供磁盘上的静态文件。"""
 
-    kind: Literal["remote", "local"]
+    kind: Literal["remote", "local", "static"]
 
     # remote 专用
     nodes: list[Node] = []
@@ -46,6 +48,9 @@ class Upstream(BaseModel):
 
     # local 专用
     handler: Callable | None = None  # 一个 async 函数
+
+    # static 专用：目录的绝对路径
+    directory: str | None = None
 
     @classmethod
     def remote(
@@ -74,11 +79,22 @@ class Upstream(BaseModel):
         """
         return cls(kind="local", handler=handler)
 
+    @classmethod
+    def static(cls, directory: str | Path) -> Upstream:
+        """构造一个静态文件 Upstream：请求路径对应 ``directory`` 下的文件。
+
+        ``directory`` 相对于配置文件所在的目录解析。未命中的路径返回 404，不会落到其他路由。
+        """
+        return cls(kind="static", directory=str(directory))
+
     @model_validator(mode="after")
     def _check_kind(self) -> Upstream:
         if self.kind == "remote":
             if not self.nodes:
                 raise ValueError("remote upstream must have at least one node")
+        elif self.kind == "static":
+            if not self.directory:
+                raise ValueError("static upstream must have a directory")
         else:
             if self.handler is None:
                 raise ValueError("local upstream must have a handler")
@@ -100,10 +116,28 @@ class WeightedTarget(BaseModel):
     weight: int = Field(default=1, gt=0)  # 必须 > 0
 
 
+class Filter(BaseModel):
+    """请求生命周期中的一个钩子，与 APISIX 的插件同构。
+
+    传入一个 Python 对象（通常是实例），框架在加载期读取它按阶段命名的方法：
+    rewrite、access、balancer、header_filter、body_filter、log。没有实现的方法不被调用。
+
+    ``priority`` 数值大的先执行；作用域之间固定为：全局 → Service → Route。
+    """
+
+    obj: Any
+    priority: int = 0
+
+    @property
+    def name(self) -> str:
+        return type(self.obj).__name__
+
+
 class Service(BaseModel):
     """把流量按权重分发到一个或多个 Upstream。"""
 
     targets: list[WeightedTarget] = []  # 构造后至少有一个元素
+    filters: list[Filter] = []
 
     @model_validator(mode="after")
     def _check_targets(self) -> Service:
@@ -127,6 +161,7 @@ class Route(BaseModel):
 
     service: Service | None = None
     upstream: Upstream | None = None
+    filters: list[Filter] = []
 
     # 标记本实例是否已经完成过匿名 Service 的生成。
     #
@@ -187,3 +222,5 @@ class GatewayConfig(BaseModel):
     """一个网关实例的完整拓扑。"""
 
     routes: list[Route] = []
+    filters: list[Filter] = []  # 全局过滤器，对所有路由生效
+    filters: list[Filter] = []  # 全局过滤器，对所有路由生效

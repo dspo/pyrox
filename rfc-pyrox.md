@@ -162,11 +162,63 @@ Pyrox 项目有三种形态，相邻形态之间可以双向迁移：
 
 ## 4. 核心机制
 
-### 4.1 管线编译器
+### 4.1 请求生命周期与过滤器
 
-- 加载期（启动与热更新时各执行一次）：Rust 读取 Python 拓扑中的 Route、Service、filters 描述符，实例化为对应的 Tower Layer（RateLimitLayer、JwtAuthLayer 等），与终端执行器组装成一个 Tower Service，由 ArcSwap 保存。外层的 `axum::Router` 是静态的，通过 `fallback_service` 引用这个 Service，不参与热更新。
-- 运行期：请求经过 Rust 过滤器时不进入 Python；限流或鉴权失败直接在 Rust 层返回 429 / 401。校验结果（如 user_id）写入 Request Extensions，供 handler 通过 `depends.auth_subject()` 提取。
-- 渐进下沉：业务可先用 `filters.python_guard(fn)` 写 Python 过滤器验证逻辑；成为热点后由专家改为 Rust 过滤器。若该过滤器已内置于引擎，业务侧只需替换一个引用；否则在双栖工程中实现并重新构建（纯 Python 工程先执行 `pyrox add-rust`）。
+#### 定位：与 APISIX 同构
+
+pyrox 对 Axum 而言是一个 handler。Axum 负责 HTTP 解析与 Tower Service 的骨架；路由匹配交给 Axum 的 Router（Python 声明的每条路由在加载期注册到 Router 上，路径语法、参数提取、优先级都遵循 Axum 的规则）；匹配之后的处理由 pyrox 的调度器按固定的生命周期推进。这与 APISIX 的结构相同：OpenResty 提供 phase 钩子，APISIX 在每个 phase 中按优先级遍历插件。
+
+路由匹配之后，请求依次经过以下阶段。每个阶段上可以挂任意多个过滤器，它们按优先级从高到低执行。
+
+| 阶段 | 时机 | 典型用途 | 可否结束请求 |
+|---|---|---|---|
+| `rewrite` | 路由匹配后最早 | 认证、改写 URI 与上下文变量 | 是 |
+| `access` | 转发或调用 handler 之前 | 访问控制、限流 | 是 |
+| `balancer` | 选择上游节点时 | 自定义负载均衡 | 否 |
+| `header_filter` | 收到上游响应头之后 | 增删响应头 | 否 |
+| `body_filter` | 收到响应体时（分块） | 改写响应体 | 否 |
+| `log` | 请求结束 | 审计、统计 | 否 |
+
+`rewrite` 与 `access` 阶段的过滤器返回 `Response` 时，请求立即以该响应结束，后续阶段不再执行；其余阶段返回值被忽略。需要提前结束时不要抛异常，直接返回响应。
+
+#### 作用域
+
+过滤器可以挂在 `Service` 上（一组路由共享），也可以挂在单条 `Route` 上。同一请求同时命中两者时，`Service` 上的过滤器先执行。全局过滤器挂在整个拓扑上，对所有请求生效，在 `Service` 与 `Route` 的过滤器之前执行。
+
+#### Python 侧的表达
+
+一个过滤器是一个类，按阶段命名方法；框架只调用存在的方法。这与 APISIX 插件同构。
+
+```python
+class AuthFilter:
+    priority = 100                     # 数值大的先执行；缺省为 0
+
+    async def rewrite(self, ctx) -> Response | None:
+        """认证。返回 Response 则请求立即结束。"""
+        token = ctx.headers.get("authorization")
+        if not token:
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        ctx.state["user"] = decode(token)
+
+    async def log(self, ctx, response) -> None:
+        audit.record(ctx, response)
+
+CONFIG = GatewayConfig(
+    routes=[Route(path="/api/goods", upstream=list_goods, filters=[AuditFilter()])],
+    services=[Service(name="api", filters=[AuthFilter()])],
+    filters=[TraceFilter()],           # 全局
+)
+```
+
+`ctx` 是当前请求的上下文：`ctx.headers`、`ctx.query`、`ctx.path_params`、`ctx.state`（同一请求内各阶段共享的可写字典）、`ctx.method`、`ctx.path`。handler 通过 `depends.state("user")` 读取过滤器写入的状态。
+
+`header_filter` 与 `body_filter` 阶段额外接收 `response`：前者可修改 `response.headers`，后者以字节块为单位处理 `response.body`。
+
+#### 编译与运行
+
+- 加载期（启动与热更新时各执行一次）：Rust 读取拓扑，把每条路由注册到 Axum 的 Router 上；过滤器按阶段与优先级组装成有序列表，挂在路由对应的 Service 上；整个 Router 由 ArcSwap 持有。
+- 运行期：Axum 匹配路由后，pyrox 调度器依次执行各阶段的过滤器。Rust 实现的过滤器不进入 Python；Python 过滤器经 PyO3 调用，跨阶段共享的 `ctx.state` 由引擎维护。
+- 渐进下沉：业务先写 Python 过滤器；成为热点后改为 Rust 过滤器（实现同一个 trait），业务侧只需替换一个引用。内置的限流、JWT 鉴权等以 Rust 过滤器的形式提供。
 
 ### 4.2 Python 声明式拓扑与热更新
 
@@ -189,6 +241,34 @@ Pyrox 项目有三种形态，相邻形态之间可以双向迁移：
 - 监听开始后的最初 500ms 内忽略文件事件，避免启动期的首次导入触发一次多余的重新加载。
 - `persistent_state` 由引擎注入的宿主模块 `pyrox_host` 提供，它不参与热更新。它也是 Python 侧跨模块共享状态的推荐载体：业务模块不应通过环境变量或其他进程级全局量在模块间传递状态，那会让状态在热更新时丢失，也无法在测试中替换。
 - 重新导入前必须同时做三件事，缺一不可：按规范化后的路径清除 `sys.modules` 中的项目模块；调用 `importlib.invalidate_caches()`；清除 `sys.path_importer_cache`。仅删除 `sys.modules` 条目时，`importlib` 的文件缓存仍会返回旧内容。路径比较必须先规范化：macOS 等平台上 `/tmp` 是 `/private/tmp` 的符号链接，字面值比较会匹配失败，导致模块不被清除、热更新静默不生效，这一缺陷由单元测试发现。
+
+#### 两种等价的声明方式
+
+显式定义 `Route -> Service -> Upstream`，或者用装饰器把路由与 handler 放在一起。装饰器只是 `Route` 的另一种写法，不引入新概念；装饰后的函数仍然是普通的 async 函数，可以直接调用和测试。
+
+```python
+@get("/api/users/{id}", filters=[AuthFilter()])
+async def get_user(id: int): ...
+
+@post("/api/users")
+async def create_user(body: CreateUser): ...
+
+CONFIG = GatewayConfig(routes=collect_routes(get_user, create_user), filters=[TraceFilter()])
+```
+
+`collect_routes` 接收模块或函数，按定义顺序转为 `Route` 列表；也可以与显式定义的路由混用。
+
+#### 应用入口
+
+Rust 侧的 `main.rs` 只声明 SDK 并启动，不出现 PyO3：
+
+```rust
+fn main() {
+    pyrox::Engine::from_env().sdk(meituan::python::SDK).run();
+}
+```
+
+`#[pyrox::sdk]` 宏为每个 SDK 生成 `SDK` 常量（模块名与注册函数），开发者只传这个常量。
 
 ### 4.2.1 SDK 的开发方式：宏消除 PyO3 样板
 

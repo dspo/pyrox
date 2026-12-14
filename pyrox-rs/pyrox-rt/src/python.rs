@@ -68,6 +68,12 @@ pub struct PyCallable {
     locals: Arc<TaskLocals>,
 }
 
+impl Clone for PyCallable {
+    fn clone(&self) -> Self {
+        Python::attach(|py| PyCallable { func: self.func.clone_ref(py), locals: self.locals.clone() })
+    }
+}
+
 impl PyCallable {
     /// 须在持有 GIL 时调用，且当前线程上有正在运行的事件循环。
     pub fn new(py: Python<'_>, func: Bound<'_, PyAny>) -> PyResult<Self> {

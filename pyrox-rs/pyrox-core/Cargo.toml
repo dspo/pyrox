@@ -23,7 +23,7 @@ whl = ["pyo3/extension-module"]
 [dependencies]
 pyo3 = { version = "0.30", default-features = false }
 pyrox-rt = { path = "../pyrox-rt" }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time", "macros", "sync", "fs"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 hyper = { version = "1", features = ["client"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
@@ -32,7 +32,6 @@ serde_json = "1"
 serde_urlencoded = "0.7"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs"] }
 arc-swap = "1"
 notify = "9"
 # 链路追踪：tracing 作为门面，tracing-opentelemetry 把 span 交给 opentelemetry 导出。
@@ -42,3 +41,7 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-stdout = "0.33"
+
+[dev-dependencies]
+# 测试路由匹配时直接用 Axum 的前缀树（matchit），验证 Python 声明的路径与 Axum 的语义一致。
+matchit = "0.8"

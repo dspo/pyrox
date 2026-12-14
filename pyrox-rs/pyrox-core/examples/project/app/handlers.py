@@ -172,3 +172,16 @@ async def update_quota(
         "client_ip": raw_req.client_ip if raw_req else None,
         "path": raw_req.path if raw_req else None,
     }
+
+
+class HeaderFilter:
+    """示例：access 阶段要求请求头带 x-token，log 阶段记录状态。"""
+
+    async def access(self, ctx):
+        if ctx["headers"].get("x-token") != "secret":
+            from pyrox import JSONResponse
+            return JSONResponse({"error": "缺少 token"}, status_code=401)
+
+    async def log(self, ctx):
+        with open("/tmp/filter-log.txt", "a") as f:
+            f.write(f"{ctx['path']} {ctx['status']}\n")
