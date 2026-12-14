@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pyrox-core"
+version = "0.1.0"
+requires-python = ">=3.14"
+
+[tool.maturin]
+# 编译出的扩展模块；纯 Python 工程通过 python -m pyrox 使用它。
+module-name = "pyrox_core"
+features = ["whl"]

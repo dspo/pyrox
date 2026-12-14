@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::templates::{self, Names};
 use crate::util::{self, Result};
@@ -58,67 +58,22 @@ pub fn run(path: Option<&Path>) -> Result<()> {
         println!("Cargo.toml: {note}");
     }
 
-    // 3. 新文件：已有的都不覆盖。
-    let lib_root: PathBuf = util::toml_string_value(&cargo, "lib", "path")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("src/lib.rs"));
-    let lib_target = if project.join(&lib_root).exists() {
-        println!(
-            "{} 已存在，未覆盖。已改为写入 src/pyrox_entry.rs，请在该 crate 的 lib 根模块（{}）中加入 `mod pyrox_entry;`",
-            project.join(&lib_root).display(),
-            lib_root.display()
-        );
-        project.join("src/pyrox_entry.rs")
-    } else {
-        project.join(&lib_root)
-    };
-    util::write_file(&lib_target, &templates::lib_rs(&names))?;
-
-    let package = format!("python/{}", names.ident);
-    let init_py = format!("{package}/__init__.py");
-    let main_py = format!("{package}/__main__.py");
-    let main_py_content = templates::python_main_py(&names);
-    let files = [
-        ("config/gateway_config.py", templates::gateway_config_py()),
-        ("app/__init__.py", ""),
-        ("app/handlers.py", templates::handlers_py()),
-        (init_py.as_str(), templates::python_init_py()),
-        (main_py.as_str(), main_py_content.as_str()),
+    // 3. 新文件：已有的都不覆盖。生成 Python 业务目录与一个 SDK crate。
+    let sdk = format!("crates/{}_sdk", names.ident);
+    let files: Vec<(String, String)> = vec![
+        ("app/config/gateway_config.py".into(), templates::gateway_config_py().to_string()),
+        ("app/handlers/__init__.py".into(), String::new()),
+        ("app/handlers/views.py".into(), templates::handlers_py().to_string()),
+        (format!("{sdk}/Cargo.toml"), templates::sdk_cargo_toml(&names)),
+        (format!("{sdk}/pyproject.toml"), templates::sdk_pyproject_toml(&names)),
+        (format!("{sdk}/src/lib.rs"), templates::sdk_lib_rs(&names)),
     ];
-    for path in templates::write_files(&project, &files, true)? {
+    let borrowed: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    for path in templates::write_files(&project, &borrowed, true)? {
         println!("{path} 已存在，未覆盖。");
     }
 
-    // 4. maturin 构建配置。
-    let pyproject_path = project.join("pyproject.toml");
-    let maturin = templates::pyproject_maturin_sections(&names);
-    match fs::read_to_string(&pyproject_path) {
-        Ok(existing) => {
-            match missing_maturin_sections(&existing, &maturin) {
-                None => println!("pyproject.toml 已有 [build-system] 与 [tool.maturin]，跳过。"),
-                Some((addition, missing)) => {
-                    util::append_file(&pyproject_path, &addition)?;
-                    println!("pyproject.toml 中加入 {missing}。");
-                }
-            }
-            if !existing.contains("package = false") {
-                println!(
-                    "提示：pyproject.toml 没有 `[tool.uv] package = false`。pyrox serve 执行 uv sync 时会尝试用 maturin \
-                     把本项目构建成 wheel；如果只想安装依赖，请加上这一节。"
-                );
-            }
-        }
-        Err(_) => {
-            let minimal = format!(
-                "[project]\nname = \"{}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\n\
-                 dependencies = [\"pyrox>=0.1\", \"pyrox-core>=0.1\"]\n\n[tool.uv]\npackage = false\n{}",
-                names.name, maturin
-            );
-            util::write_file(&pyproject_path, &minimal)?;
-        }
-    }
-
-    // 5. 说明文档。
+    // 4. 说明文档。
     let readme = project.join(README);
     if readme.exists() {
         println!("{README} 已存在，未覆盖。");
@@ -126,35 +81,12 @@ pub fn run(path: Option<&Path>) -> Result<()> {
         util::write_file(&readme, &templates::adopt_readme())?;
     }
 
-    println!(
-        "已把 {} 接入 Pyrox。已有的 Rust 源文件均未修改。",
-        project.display()
-    );
-    println!(
-        "请阅读 {}，按其中的说明在 src/main.rs 中启动引擎。",
-        readme.display()
-    );
+    println!("已把 {} 接入 Pyrox。已有的 Rust 源文件均未修改。", project.display());
+    println!("在 src/main.rs 中调用 pyrox::Engine::from_env().sdk(crate::SDK).run() 启动引擎。");
     Ok(())
 }
 
 /// `pyproject.toml` 还缺哪些 maturin 小节：返回需要追加的文本与说明；两节都有时返回 `None`。
-fn missing_maturin_sections(existing: &str, maturin: &str) -> Option<(String, String)> {
-    let headers: Vec<String> = existing.lines().filter_map(util::header_name).collect();
-    let has = |h: &str| headers.iter().any(|x| x == h);
-    let (build_system, tool_maturin) = maturin
-        .split_once("[tool.maturin]")
-        .map(|(b, m)| (b.to_string(), format!("[tool.maturin]{m}")))
-        .expect("模板中一定含有 [tool.maturin]");
-    match (has("build-system"), has("tool.maturin")) {
-        (true, true) => None,
-        (true, false) => Some((format!("\n{tool_maturin}"), "[tool.maturin]".to_string())),
-        (false, true) => Some((build_system, "[build-system]".to_string())),
-        (false, false) => Some((
-            maturin.to_string(),
-            "[build-system] 与 [tool.maturin]".to_string(),
-        )),
-    }
-}
 
 /// 在 `Cargo.toml` 文本上增量补上 Pyrox 需要的配置，返回新文本与给用户的说明。
 /// 只做行级编辑：识别 `[table]` / `[[table]]` 小节头与 `key = value` 行，不重排已有内容。

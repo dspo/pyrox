@@ -10,9 +10,9 @@ import sys
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="pyrox", description="启动 Pyrox 网关")
-    parser.add_argument("project_dir", nargs="?", default=".", help="项目目录，需包含 config/ 与 app/")
+    parser.add_argument("project_dir", nargs="?", default=".", help="项目目录，需包含 app/config/ 与 app/handlers/")
     parser.add_argument("--listen", default="127.0.0.1:8080", help="监听地址")
-    parser.add_argument("--config", default="config", help="配置目录（相对项目目录）")
+    parser.add_argument("--config", default="app/config", help="配置目录（相对项目目录）")
     parser.add_argument("--module", default="gateway_config", help="配置模块名")
     args = parser.parse_args()
 

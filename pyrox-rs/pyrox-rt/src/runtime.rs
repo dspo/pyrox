@@ -184,6 +184,24 @@ pub mod sdk {
         }
     }
 
+    /// 基础类型直接转换。结构体用 #[derive(PyTypedDict)]，经 serde_json 中转。
+    macro_rules! into_py_value {
+        ($($t:ty),* $(,)?) => {
+            $(impl IntoPyValue for $t {
+                fn into_py<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                    Ok(self.into_pyobject(py)?.into_any())
+                }
+            })*
+        };
+    }
+    into_py_value!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64, String);
+
+    impl IntoPyValue for bool {
+        fn into_py<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+            Ok(self.into_pyobject(py)?.to_owned().into_any())
+        }
+    }
+
     /// 把 async 方法的返回值转成 Python 对象：`Ok(v)` 经 `IntoPyValue`，`Err(e)` 经 `Into<PyErr>`。
     /// 必须在 GIL 下调用；宏生成的代码在事件循环上 `attach` 后调用它。
     pub fn finish<T: IntoPyValue, E: Into<PyErr>>(result: Result<T, E>) -> PyResult<Py<PyAny>> {

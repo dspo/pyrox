@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::util::{self, Cmd, Result};
 
 /// 纯 Python 工程默认使用的 Python 版本。
-const DEFAULT_PYTHON: &str = "3.12";
+const DEFAULT_PYTHON: &str = "3.14";
 
 /// 工程内 venv 的解释器路径。
 pub fn venv_python(project: &Path) -> PathBuf {
