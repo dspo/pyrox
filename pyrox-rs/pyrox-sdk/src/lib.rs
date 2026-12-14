@@ -152,7 +152,7 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     let class_name = type_name(self_ty);
     let mut lines = String::new();
     lines.push_str(&format!("\"\"\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n\n", class_name));
-    lines.push_str("from typing import Any\n\n");
+    lines.push_str("from typing import Any\n\nfrom ._types import *\n\n");
     lines.push_str(&format!("class {}:\n", class_name));
     for m in plain.iter().copied() {
         if let Some(sig) = py_signature(m, false) {
@@ -183,11 +183,15 @@ fn type_name(ty: &syn::Type) -> String {
 /// Rust 类型与 Python 类型的精确对应由 PyO3 的转换规则决定，Any 是准确的上界。
 fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
     // 对 Python 可见的参数：跳过 self 与 PyO3 注入的 `py: Python`（它不出现在 Python 侧）。
+    // 参数类型从 Rust 注解映射，让存根精确而不是全部 Any。
     let visible: Vec<String> = m.sig.inputs.iter().filter_map(|a| {
         if is_self(a) || is_py(a) {
             return None;
         }
-        Some(param_name(a))
+        match a {
+            syn::FnArg::Typed(p) => Some(format!("{}: {}", param_name(a), typed_dict::py_type(&p.ty))),
+            _ => Some(param_name(a)),
+        }
     }).collect();
     if m.sig.ident == "new" {
         return Some(format!("def __init__({}) -> None: ...", [vec!["self".to_string()], visible].concat().join(", ")));
@@ -196,7 +200,29 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
     let mut params = vec!["self".to_string()];
     params.extend(visible);
     let prefix = if is_async { "async def" } else { "def" };
-    Some(format!("{} {}({}) -> Any: ...", prefix, name, params.join(", ")))
+    // 返回值：Result<T, E> 取 T；T 经 py_type 映射。
+    let ret = match &m.sig.output {
+        syn::ReturnType::Type(_, t) => typed_dict::py_type(result_ok_type(t).unwrap_or(t.as_ref())),
+        syn::ReturnType::Default => "None".to_string(),
+    };
+    Some(format!("{} {}({}) -> {}: ...", prefix, name, params.join(", "), ret))
+}
+
+/// `Result<T, E>` 取出 T；不是 Result 时返回 None。
+fn result_ok_type(ty: &syn::Type) -> Option<&syn::Type> {
+    if let syn::Type::Path(p) = ty {
+        if let Some(last) = p.path.segments.last() {
+            if last.ident == "Result" {
+                if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
+                    return args.args.iter().find_map(|a| match a {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 fn is_self(a: &syn::FnArg) -> bool {
