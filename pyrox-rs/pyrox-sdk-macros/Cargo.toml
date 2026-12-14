@@ -1,0 +1,13 @@
+[package]
+name = "pyrox-sdk-macros"
+version = "0.1.0"
+edition = "2021"
+description = "pyrox SDK 的 derive 宏：把纯 Rust 的 impl 块变成 PyO3 模块"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

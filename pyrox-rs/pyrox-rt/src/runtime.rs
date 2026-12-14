@@ -154,3 +154,37 @@ pub fn reload_modules(py: Python<'_>, app_dir: &Path, config_dir: &Path, module:
     let m = PyModule::import(py, module)?;
     Ok(m.unbind().into_any())
 }
+
+/// SDK 开发者面对的辅助类型：由 `pyrox_sdk` 宏使用，业务代码一般不直接调用。
+pub mod sdk {
+    use pyo3::prelude::*;
+
+    /// 方法返回值如何变成 Python 对象。SDK crate 为自己的类型实现它。
+    pub trait IntoPyValue: Send + 'static {
+        fn into_py<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
+    }
+
+    impl IntoPyValue for serde_json::Value {
+        fn into_py<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+            crate::pyjson::json_to_py(py, &self)
+        }
+    }
+
+    impl IntoPyValue for () {
+        fn into_py<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+            Ok(py.None().into_bound(py))
+        }
+    }
+
+    /// 把 async 方法的返回值转成 Python 对象：`Ok(v)` 经 `IntoPyValue`，`Err(e)` 经 `Into<PyErr>`。
+    /// 必须在 GIL 下调用；宏生成的代码在事件循环上 `attach` 后调用它。
+    pub fn finish<T: IntoPyValue, E: Into<PyErr>>(result: Result<T, E>) -> PyResult<Py<PyAny>> {
+        Python::attach(|py| {
+            let obj = match result {
+                Ok(v) => v.into_py(py)?,
+                Err(e) => return Err(e.into()),
+            };
+            Ok(obj.unbind())
+        })
+    }
+}

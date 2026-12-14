@@ -13,3 +13,4 @@ pub mod runtime;
 pub use interpreter::InterpreterPaths;
 pub use python::PyCallable;
 pub use runtime::{future_into_py, run, run_until_complete, Runtime, SdkRegistrar};
+pub use runtime::sdk;

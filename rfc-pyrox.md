@@ -190,6 +190,30 @@ Pyrox 项目有三种形态，相邻形态之间可以双向迁移：
 - `persistent_state` 由引擎注入的宿主模块 `pyrox_host` 提供，它不参与热更新。它也是 Python 侧跨模块共享状态的推荐载体：业务模块不应通过环境变量或其他进程级全局量在模块间传递状态，那会让状态在热更新时丢失，也无法在测试中替换。
 - 重新导入前必须同时做三件事，缺一不可：按规范化后的路径清除 `sys.modules` 中的项目模块；调用 `importlib.invalidate_caches()`；清除 `sys.path_importer_cache`。仅删除 `sys.modules` 条目时，`importlib` 的文件缓存仍会返回旧内容。路径比较必须先规范化：macOS 等平台上 `/tmp` 是 `/private/tmp` 的符号链接，字面值比较会匹配失败，导致模块不被清除、热更新静默不生效，这一缺陷由单元测试发现。
 
+### 4.2.1 SDK 的开发方式：宏消除 PyO3 样板
+
+Rust 实现的 SDK 通过 PyO3 暴露给 Python。直接用 PyO3 写 SDK 时，每个方法都要手写参数提取、把 `self` 与参数 clone 进 `'static` 的 async 块、用 `future_into_py` 提交到事件循环、再在 GIL 下把结果转成 Python 对象。xmj-mt 的美团 SDK 中这类样板占了暴露层 45 处，真正的业务语义只有 6 个方法。
+
+`pyrox-sdk-macros` 提供 `#[pyrox_sdk]`，让开发者只写纯 Rust 的 async 方法：
+
+```rust
+#[pyrox_class]
+#[derive(Clone)]
+struct Client { /* 凭据 */ }
+
+#[pyrox_sdk(name = "pyrox_meituan")]
+impl Client {
+    #[new]
+    fn new(apps: &Bound<'_, PyDict>) -> PyResult<Self> { ... }
+
+    async fn list_goods(&self, shop: Shop, offset: u32, limit: u32) -> Result<Json, SdkError> { ... }
+}
+```
+
+宏为每个 async 方法生成 PyO3 包装：提取参数，用 `pyrox_rt::future_into_py` 提交到引擎的事件循环，再由 `pyrox_rt::sdk::finish` 在 GIL 下把返回值转成 Python 对象。返回值实现 `IntoPyValue`（`serde_json::Value` 已实现），错误实现 `Into<PyErr>`。同步方法（含 `new`）原样进入 `#[pymethods]`，可以继续使用 PyO3 的类型。
+
+`future_into_py` 是引擎与 SDK 共用的桥接原语，`Request` 代理对象的 `req.body.json()` 也用它；两者跑在同一个 Tokio 运行时上。
+
 ### 4.3 跨语言数据通道：三层结构化投递
 
 HTTP 报文的解析全部在 Rust 侧完成，Python handler 拿到的已经是结构化的数据，不需要接触原始报文。Hyper 在 Rust 侧把字节流解析为标准的请求结构，之后按三层投递给 Python。
