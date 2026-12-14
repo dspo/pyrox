@@ -1,0 +1,45 @@
+# 基本持续集成：构建与测试 Rust 工作区与 Python 包。不发布任何制品。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: rust (${{ matrix.build }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [bin, whl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 编译与单元测试
+        working-directory: pyrox-rs
+        env:
+          PYO3_PYTHON: ${{ env.pythonLocation }}/bin/python
+        run: |
+          if [ "${{ matrix.build }}" = "bin" ]; then
+            cargo test --workspace --features bin
+          else
+            cargo check --workspace --no-default-features --features whl
+          fi
+
+  python:
+    name: python package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装 pydantic 与 pytest 并运行测试
+        run: |
+          python -m pip install -q pydantic opentelemetry-api pytest
+          python -m pytest pyrox-py/pyrox/tests -q
