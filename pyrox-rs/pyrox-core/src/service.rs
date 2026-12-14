@@ -712,7 +712,8 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
     for route in &topo.routes {
         let route = Arc::new(route.clone());
         for path in &route.paths {
-            let axum_path = Topology::axum_path(path);
+            // Axum 0.8 的 {/*rest} 不匹配空路径：根通配 /* 需要同时注册 "/" 与 "/{*rest}"。
+            let axum_paths: Vec<String> = if path == "/*" { vec!["/".to_string(), "/{*rest}".to_string()] } else { vec![Topology::axum_path(path)] };
             let methods: Vec<axum::http::Method> = route.methods.iter().cloned().collect();
             // 每个端点：一个真正的 Axum handler，用提取器拿到路径参数后交给 PyroxService。
             let make = {
@@ -747,7 +748,9 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
                     mr = mr.on(axum::routing::MethodFilter::HEAD, make());
                 }
             }
-            router = router.route(&axum_path, mr);
+            for axum_path in &axum_paths {
+                router = router.route(axum_path, mr.clone());
+            }
         }
     }
     router
