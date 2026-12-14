@@ -38,6 +38,17 @@ myapp/
 └── pyproject.toml
 ```
 
+## 命名空间
+
+按开发者正在做什么分包，而不是按实现机制：
+
+| 包 | 用途 |
+|---|---|
+| `pyrox.http` | 写 handler：路由装饰器、`Request` / `Response`、过滤器、依赖、链路追踪 |
+| `pyrox.gateway` | 配置网关：`GatewayConfig` / `Route` / `Service` / `Upstream` |
+
+顶层 `pyrox` 不导出任何符号，导入路径必须写明子包。看到 `from pyrox.gateway import Route` 就知道这是网关配置，看到 `from pyrox.http import get` 就知道这是接口。
+
 ## 写路由
 
 两种等价的写法，可以混用。
@@ -45,7 +56,7 @@ myapp/
 **装饰器**：路由与 handler 放在一起，适合大多数接口。
 
 ```python
-from pyrox import get
+from pyrox.http import get
 
 @get("/api/users/{user_id}")
 async def get_user(user_id: int, verbose: bool = False) -> dict:
@@ -55,7 +66,7 @@ async def get_user(user_id: int, verbose: bool = False) -> dict:
 **显式定义**：`Route -> Upstream`，适合需要把路由与实现分开组织的场景。
 
 ```python
-from pyrox import GatewayConfig, Route, Upstream
+from pyrox.gateway import GatewayConfig, Route, Upstream
 
 CONFIG = GatewayConfig(routes=[
     Route(path="/api/users/{user_id}", methods=["GET"], upstream=Upstream.local(get_user)),
@@ -83,7 +94,7 @@ async def create_user(body: CreateUser) -> dict:
 过滤器按阶段介入请求生命周期，与 APISIX 的插件同构：一个类，按阶段命名方法。
 
 ```python
-from pyrox import Filter, get
+from pyrox.http import Filter, get
 
 class AuthFilter:
     async def access(self, ctx):

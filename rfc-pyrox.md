@@ -224,6 +224,27 @@ handler 的参数获取有三种方式，按接口形态选择：签名绑定（
 - 运行期：Axum 匹配路由后，pyrox 调度器依次执行各阶段的过滤器。Rust 实现的过滤器不进入 Python；Python 过滤器经 PyO3 调用，跨阶段共享的 `ctx.state` 由引擎维护。
 - 渐进下沉：业务先写 Python 过滤器；成为热点后改为 Rust 过滤器（实现同一个 trait），业务侧只需替换一个引用。内置的限流、JWT 鉴权等以 Rust 过滤器的形式提供。
 
+### 4.1.1 Python 包的命名空间
+
+Python 侧按开发者正在做什么分包，而不是按实现机制：
+
+| 包 | 内容 |
+|---|---|
+| `pyrox.http` | 写 handler 时的入口：路由装饰器、`Request` / `Response`、过滤器、依赖、链路追踪。提供类似 FastAPI 的体验 |
+| `pyrox.gateway` | 配置网关拓扑：`GatewayConfig` / `Route` / `Service` / `Upstream` / `Node`。提供类似 APISIX 的体验 |
+| `pyrox._signature` | 引擎契约：`compile_handler`、`error_response`、`ParameterError` 体系。Rust 引擎在加载期按此路径访问，业务代码不直接使用 |
+| `pyrox._depends` | 依赖的实现，由 `http` 重导出 |
+
+顶层 `pyrox` 只有 `__version__`，不重导出任何符号。导入路径必须写明子包，让代码自解释：`from pyrox.gateway import Route` 是网关配置，`from pyrox.http import get` 是接口。
+
+`Filter` 定义在 `http`，`gateway` 不重导出：过滤器本身是 HTTP 概念，配置网关时从 `http` 导入。
+
+引擎依赖的符号路径由 `pyrox/tests/test_contract.py` 固定，改名必须同步修改 `pyrox-core` 的 `service.rs` 与 `config.rs`。
+
+Python 最低版本为 3.14：泛型 TypedDict（PEP 695）需要它，`#[derive(PyTypedDict)]` 生成的泛型结构体依赖这一语法。
+
+SDK 以独立包的形式发布（`import myapp_sdk`），不重导出到 `pyrox.<name>`。PEP 420 namespace package 需要 `pyrox` 变成 namespace 包，而该名字在 PyPI 上已被无关包占用，改动大而收益小；独立包的形态也更利于单独分发。
+
 ### 4.2 Python 声明式拓扑与热更新
 
 配置形态：Python 脚本（Configuration as Code），支持循环、函数封装与 Pydantic 校验，替代网关 YAML。
