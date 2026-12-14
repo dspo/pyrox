@@ -185,7 +185,11 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
         if name == "new" { continue; }
         let prefix = if m.sig.asyncness.is_some() { "async " } else { "" };
         py.push_str(&format!("\n    {}def {}(self, *args, **kwargs):\n", prefix, name));
-        py.push_str(&format!("        return self._native.{}(*args, **kwargs)\n", name));
+        if m.sig.asyncness.is_some() {
+            py.push_str(&format!("        return await self._native.{}(*args, **kwargs)\n", name));
+        } else {
+            py.push_str(&format!("        return self._native.{}(*args, **kwargs)\n", name));
+        }
     }
     std::fs::write(dir.join("__init__.py"), py).expect("写入 .py 失败");
 }
@@ -233,6 +237,15 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
         }
     }).collect();
     if m.sig.ident == "new" {
+        // 可选参数（Option<T>）在 Python 侧有默认值 None。
+        let visible: Vec<String> = m.sig.inputs.iter().skip(1).filter(|a| !is_self(a)).map(|a| match a {
+            syn::FnArg::Typed(p) => {
+                let name = param_name(a);
+                let ty = typed_dict::py_type(&p.ty);
+                if typed_dict::is_option(&p.ty) { format!("{}: {} = ...", name, ty) } else { format!("{}: {}", name, ty) }
+            }
+            _ => param_name(a),
+        }).collect();
         return Some(format!("def __init__({}) -> None: ...", [vec!["self".to_string()], visible].concat().join(", ")));
     }
     let name = m.sig.ident.to_string();
