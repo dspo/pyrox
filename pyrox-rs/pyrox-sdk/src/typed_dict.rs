@@ -218,10 +218,10 @@ pub(crate) fn py_type(ty: &Type) -> String {
             }
         }
         // 其他类型按名字引用：嵌套的 PyTypedDict / Pydantic 结构体，或泛型参数 T
-        match simple.as_str() {
+        return match simple.as_str() {
             "BTreeMap" | "HashMap" => "dict[str, Any]".to_string(),
             _ => simple,
-        }
+        };
     }
     "Any".to_string()
 }
