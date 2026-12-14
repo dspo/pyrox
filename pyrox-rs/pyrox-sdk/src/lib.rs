@@ -203,7 +203,7 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     }
     py.push_str("):\n");
     py.push_str(&format!("        self._native = _native.{}(", class_name));
-    py.push_str(&py_args_list(plain.iter().copied().find(|m| m.sig.ident == "new").map(|m| m.sig.inputs.iter().skip(1).cloned().collect()).unwrap_or_default()));
+    py.push_str(&py_args_list(plain.iter().copied().find(|m| m.sig.ident == "new").map(|m| m.sig.inputs.iter().cloned().collect()).unwrap_or_default()));
     py.push_str(")\n");
     for m in plain.iter().copied().chain(async_fns.iter().copied()) {
         let name = m.sig.ident.to_string();
@@ -213,7 +213,7 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
         py.push_str(&py_params_py(m));
         py.push_str("):\n");
         py.push_str(&format!("        return {}self._native.{}(", if m.sig.asyncness.is_some() { "await " } else { "" }, name));
-        py.push_str(&py_args_list(m.sig.inputs.iter().skip(1).cloned().collect()));
+        py.push_str(&py_args_list(m.sig.inputs.iter().cloned().collect()));
         py.push_str(")\n");
     }
     std::fs::write(dir.join("__init__.py"), py).expect("写入 .py 失败");
@@ -345,7 +345,7 @@ pub fn py_typed_dict(input: TokenStream) -> TokenStream {
 /// 生成 Python 包装方法的参数列表（带类型注解，与存根一致）。
 fn py_params_py(m: &syn::ImplItemFn) -> String {
     let mut out = String::new();
-    for a in m.sig.inputs.iter().skip(1) {
+    for a in m.sig.inputs.iter() {
         if is_self(a) || is_py(a) { continue; }
         let syn::FnArg::Typed(p) = a else { continue };
         let name = param_name(a);
