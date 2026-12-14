@@ -214,6 +214,10 @@ impl Client {
 
 `future_into_py` 是引擎与 SDK 共用的桥接原语，`Request` 代理对象的 `req.body.json()` 也用它；两者跑在同一个 Tokio 运行时上。
 
+`pyrox_sdk` 同时生成 Python 类型存根：宏把每个方法的签名输出为 `python/<module>/__init__.pyi`，随 wheel 安装后 IDE 即可识别 SDK 接口，开发者不手写存根。`pyrox_host` 的存根随 pyrox 的 Python 包安装到顶层。
+
+`cargo pyrox develop` 把工程中的 SDK crate 构建并安装到当前 `.venv`（用 `maturin build` 加 `uv pip install`，不用 `maturin develop`——它的 editable 模式会让只含 `.pyi` 的目录遮住 `.so`）。安装后 Python 单测可以直接 `import` SDK 并在 `asyncio.run` 中 `await`，不需要起服务；SDK 方法在没有引擎时也能工作，因为 `future_into_py` 会自行创建 Tokio 运行时。
+
 ### 4.3 跨语言数据通道：三层结构化投递
 
 HTTP 报文的解析全部在 Rust 侧完成，Python handler 拿到的已经是结构化的数据，不需要接触原始报文。Hyper 在 Rust 侧把字节流解析为标准的请求结构，之后按三层投递给 Python。

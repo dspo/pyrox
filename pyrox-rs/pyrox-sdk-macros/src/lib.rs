@@ -40,6 +40,7 @@ pub fn pyrox_sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut plain = Vec::new();
     let mut wrapped = Vec::new();
+    let mut wrapped_src: Vec<syn::ImplItemFn> = Vec::new();
     let mut originals = Vec::new();
     for member in item.items.iter() {
         let ImplItem::Fn(m) = member else { continue };
@@ -52,13 +53,16 @@ pub fn pyrox_sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
             inner.attrs.retain(|a| !a.path().is_ident("pyo3"));
             originals.push(inner);
             wrapped.push(wrap_async_method(m));
+            wrapped_src.push(m.clone());
         } else {
             plain.push(m.clone());
         }
     }
 
+    let plain_refs: Vec<_> = plain.iter().collect();
+    let async_refs: Vec<_> = wrapped_src.iter().collect();
     let module_fn = quote::format_ident!("{}", module_name);
-    quote! {
+    let out = quote! {
         impl #self_ty {
             #(#originals)*
         }
@@ -74,8 +78,10 @@ pub fn pyrox_sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
             m.add_class::<#self_ty>()?;
             Ok(())
         }
-    }
-    .into()
+    };
+    // 生成类型存根，供 IDE 识别 SDK 接口。
+    emit_stub(&module_name, self_ty, &plain_refs, &async_refs);
+    out.into()
 }
 
 fn parse_module_name(attr: &TokenStream) -> String {
@@ -123,5 +129,86 @@ fn wrap_async_method(m: &syn::ImplItemFn) -> proc_macro2::TokenStream {
                 pyrox_rt::sdk::finish(result)
             })
         }
+    }
+}
+
+/// 把 impl 块中的方法签名输出为 Python 类型存根（`.pyi`），写到 `OUT_DIR`。
+///
+/// 这是 `pyrox_sdk` 的第二职责：让 IDE 在不运行代码的情况下识别 SDK 的接口。
+/// 存根由宏生成，与 Rust 签名不会漂移；开发者不手写。
+/// `build.rs` 把 `OUT_DIR/<module>.pyi` 放到 wheel 能带上的位置。
+fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn], async_fns: &[&syn::ImplItemFn]) {
+    let class_name = type_name(self_ty);
+    let mut lines = String::new();
+    lines.push_str(&format!("\"\"\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n\n", class_name));
+    lines.push_str("from typing import Any\n\n");
+    lines.push_str(&format!("class {}:\n", class_name));
+    for m in plain.iter().copied() {
+        if let Some(sig) = py_signature(m, false) {
+            lines.push_str(&format!("    {}\n", sig));
+        }
+    }
+    for m in async_fns.iter().copied() {
+        if let Some(sig) = py_signature(m, true) {
+            lines.push_str(&format!("    {}\n", sig));
+        }
+    }
+    // 直接写到 crate 的 python/<module>/ 下：maturin 按 python-source 约定把它随 .so 打包。
+    // 不经 OUT_DIR：build.rs 在 rustc 之前运行，那里的文件有先有后，不可靠。
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    let dir = std::path::Path::new(&manifest).join("python").join(module_name);
+    std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
+    std::fs::write(dir.join("__init__.pyi"), lines).expect("写入 .pyi 失败");
+}
+
+fn type_name(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_else(|| "Client".into()),
+        _ => "Client".into(),
+    }
+}
+
+/// 把一个方法签名转为 Python 存根中的一行。参数与返回值统一映射为 Any：
+/// Rust 类型与 Python 类型的精确对应由 PyO3 的转换规则决定，Any 是准确的上界。
+fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
+    // 对 Python 可见的参数：跳过 self 与 PyO3 注入的 `py: Python`（它不出现在 Python 侧）。
+    let visible: Vec<String> = m.sig.inputs.iter().filter_map(|a| {
+        if is_self(a) || is_py(a) {
+            return None;
+        }
+        Some(param_name(a))
+    }).collect();
+    if m.sig.ident == "new" {
+        return Some(format!("def __init__({}) -> None: ...", [vec!["self".to_string()], visible].concat().join(", ")));
+    }
+    let name = m.sig.ident.to_string();
+    let mut params = vec!["self".to_string()];
+    params.extend(visible);
+    let prefix = if is_async { "async def" } else { "def" };
+    Some(format!("{} {}({}) -> Any: ...", prefix, name, params.join(", ")))
+}
+
+fn is_self(a: &syn::FnArg) -> bool {
+    matches!(a, syn::FnArg::Receiver(_))
+}
+
+/// PyO3 的 `py: Python<'_>` 参数由 PyO3 注入，不是 Python 侧的参数。
+fn is_py(a: &syn::FnArg) -> bool {
+    match a {
+        syn::FnArg::Typed(p) => match &*p.ty {
+            syn::Type::Path(t) => t.path.segments.last().map(|s| s.ident == "Python").unwrap_or(false),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn param_name(a: &syn::FnArg) -> String {
+    match a {
+        syn::FnArg::Typed(p) => match &*p.pat {
+            syn::Pat::Ident(id) => id.ident.to_string(),
+            _ => "_".to_string(),
+        },
+        syn::FnArg::Receiver(_) => "self".to_string(),
     }
 }

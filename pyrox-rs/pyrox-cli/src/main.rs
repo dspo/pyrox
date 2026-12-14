@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::commands::{add_rust, adopt, build, init, serve};
+use crate::commands::{add_rust, adopt, build, develop, init, serve};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +36,11 @@ enum Command {
         /// 生成混合工程（额外生成 Cargo.toml、src/main.rs、src/lib.rs 与 python 入口包）
         #[arg(long)]
         rust: bool,
+    },
+    /// 把工程中的 Rust SDK 安装到 .venv（editable）：单测可直接 import，IDE 获得类型提示
+    Develop {
+        /// 工程目录，默认为当前目录
+        path: Option<PathBuf>,
     },
     /// 启动开发服务器：同步 uv 环境后运行引擎（前台运行，Ctrl+C 停止）
     Serve {
@@ -82,6 +87,7 @@ fn main() -> ExitCode {
     // `serve` 透传子进程的退出码，其它命令成功时返回 0。
     let result: Result<ExitCode, String> = match cli.command {
         Command::Init { name, rust } => init::run(&name, rust).map(|_| ExitCode::SUCCESS),
+        Command::Develop { path } => develop::run(path.as_deref()).map(|_| ExitCode::SUCCESS),
         Command::Serve { path, listen } => serve::run(path.as_deref(), &listen),
         Command::Build {
             path,

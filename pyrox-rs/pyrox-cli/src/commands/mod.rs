@@ -3,6 +3,7 @@
 pub mod add_rust;
 pub mod adopt;
 pub mod build;
+pub mod develop;
 pub mod env;
 pub mod init;
 pub mod serve;

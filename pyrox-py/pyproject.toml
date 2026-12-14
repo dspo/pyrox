@@ -12,4 +12,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["python/pyrox"]
+# stubs/ 下是运行时注入模块的纯存根包（只有 .pyi），需要安装到顶层才能被 IDE 解析。
+only-include = ["pyrox", "stubs/pyrox_host"]
+
+[tool.hatch.build.targets.wheel.sources]
+"pyrox" = "pyrox"
+"stubs/pyrox_host" = "pyrox_host"
