@@ -201,6 +201,7 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
                     // #[py_type(name = "T", other = "U")]：括号内是逗号分隔的 name = "T"
                     let list = attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?;
                     list.into_iter().find_map(|meta| {
+                        if let syn::Meta::NameValue(nv) = meta {
                             if nv.path.is_ident(&name) {
                                 if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(ref s), .. }) = nv.value { return Some(s.value()); }
                             }
