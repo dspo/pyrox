@@ -74,11 +74,14 @@ impl Engine {
     pub fn static_dir(self, dir: impl AsRef<Path>, prefix: impl AsRef<str>) -> Self {
         let dir = dir.as_ref().to_path_buf();
         let prefix = prefix.as_ref().trim_end_matches('/');
+        let prefix = if prefix == "/" { "" } else { prefix };
         if !dir.join("index.html").is_file() {
             return self;
         }
         let index = dir.join("index.html");
-        let mut router = Router::new().route(prefix, axum::routing::get_service(tower_http::services::ServeFile::new(&index)));
+        // axum 要求路径以 "/" 开头；空前缀（如传入 "" 或 "/"）对应根路由。
+        let index_route = if prefix.is_empty() { "/".to_string() } else { prefix.to_string() };
+        let mut router = Router::new().route(&index_route, axum::routing::get_service(tower_http::services::ServeFile::new(&index)));
         // 目录下的其他文件：递归地按相对路径提供，排除 index.html 本身。
         if let Ok(entries) = std::fs::read_dir(&dir) {
             let files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();

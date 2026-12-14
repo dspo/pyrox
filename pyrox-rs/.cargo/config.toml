@@ -1,3 +1,4 @@
 [env]
-# 开发期复用 spike 的虚拟环境；业务工程由 pyrox serve 自行创建 .venv。
-PYO3_PYTHON = { value = "../spike/.venv/bin/python", relative = true }
+# 开发期默认复用 spike 的虚拟环境；CI 或其他环境可通过预设 PYO3_PYTHON 覆盖。
+# 业务工程由 pyrox serve 自行创建 .venv，不受此项影响。
+PYO3_PYTHON = { value = "../spike/.venv/bin/python", relative = true, force = false }
