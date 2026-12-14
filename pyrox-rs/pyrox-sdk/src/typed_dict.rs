@@ -39,12 +39,12 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
     for f in data.fields.iter() {
         let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
         let ftype = py_type(&f.ty);
-        let doc = doc_comment(f);
         let decl = if is_option(&f.ty) { format!("    {}: NotRequired[{}]", fname, ftype) } else { format!("    {}: {}", fname, ftype) };
-        fields_src.push_str(&format!("    {}\n", decl));
-        if let Some(d) = doc {
+        // 文档注释放在字段上方（Python 惯例）
+        if let Some(d) = doc_comment(f) {
             fields_src.push_str(&format!("    \"\"\"{}\"\"\"\n", d.replace('"', "'")));
         }
+        fields_src.push_str(&format!("{}\n", decl));
     }
 
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
@@ -58,8 +58,12 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
         "class {}{}(TypedDict):\n    \"\"\"由 PyTypedDict 宏生成，对应 Rust 的 `{}`。\"\"\"\n{}",
         name, generic_decl, name, fields_src
     );
-    let mut content = String::from("from typing import Any, NotRequired, TypedDict\n\n");
-    content.push_str(&existing);
+    let mut content = String::new();
+    if existing.trim().is_empty() {
+        content.push_str("from typing import Any, NotRequired, TypedDict\n\n");
+    } else {
+        content.push_str(&existing);
+    }
     content.push_str(&block);
     content.push('\n');
     std::fs::write(&path, content).expect("写入 _types.pyi 失败");
