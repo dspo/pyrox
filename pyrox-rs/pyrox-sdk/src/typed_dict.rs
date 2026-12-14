@@ -207,7 +207,7 @@ pub(crate) fn py_type(ty: &Type) -> String {
         // 带泛型参数的类型：Foo<T> → Foo[T]，保留参数的映射
         if let PathArguments::AngleBracketed(args) = &p.path.segments.last().unwrap().arguments {
             if simple == "PyResult" {
-                return inner_type(ty).map(py_type).unwrap_or_else(|| "Any".into());
+                return inner_type(ty).map(|t| py_type(t)).unwrap_or_else(|| "Any".to_string());
             }
             let types: Vec<String> = args.args.iter().filter_map(|a| match a {
                 GenericArgument::Type(t) => Some(py_type(t)),
