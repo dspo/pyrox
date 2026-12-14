@@ -54,7 +54,8 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
     let path = dir.join("_types.pyi");
     let raw = std::fs::read_to_string(&path).unwrap_or_default();
     // 剥掉旧的文件头（每次重新生成只写一次）与同名类型的旧块。
-    let existing: String = raw.lines().filter(|l| !l.starts_with("from typing import")).map(|l| format!("{l}\n")).collect();
+    // 剥掉旧的文件头与 __all__：它们每次重新生成。
+    let existing: String = raw.lines().filter(|l| !l.starts_with("from typing import") && !l.starts_with("__all__ = ")).map(|l| format!("{l}\n")).collect();
     let existing = remove_block(&existing, &name.to_string());
     let block = format!(
         "class {}{}(TypedDict):\n    \"\"\"由 PyTypedDict 宏生成，对应 Rust 的 `{}`。\"\"\"\n{}",
