@@ -192,18 +192,23 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
             // 参数上的 #[pyrox::py_type(expr = "...")] 可以覆盖 Python 侧的类型注解，
             // 用于 Rust 用 String 承载 JSON 这类没有直接对应的情况。
             syn::FnArg::Typed(p) => {
-                let override_ty = p.attrs.iter().find_map(|attr| {
-                    // 识别 #[py_type = "..."]（不带路径前缀，避免要求一个真实的属性宏）
+                let name = param_name(a);
+                // 方法级属性 #[py_type(name = "...")] 按参数名覆盖 Python 侧的类型注解，
+                // 用于 Rust 用 String 承载 JSON 这类没有直接对应的情况。
+                let override_ty = m.attrs.iter().find_map(|attr| {
                     if !attr.path().is_ident("py_type") { return None; }
-                    match &attr.meta {
-                        syn::Meta::NameValue(nv) => {
-                            if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(ref s), .. }) = nv.value { Some(s.value()) } else { None }
+                    let Ok(list) = attr.parse_args::<syn::MetaList>() else { return None };
+                    list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?.into_iter().find_map(|meta| {
+                        if let syn::Meta::NameValue(nv) = meta {
+                            if nv.path.is_ident(&name) {
+                                if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(ref s), .. }) = nv.value { return Some(s.value()); }
+                            }
                         }
-                        _ => None,
-                    }
+                        None
+                    })
                 });
                 let ty = override_ty.unwrap_or_else(|| typed_dict::py_type(&p.ty));
-                Some(format!("{}: {}", param_name(a), ty))
+                Some(format!("{}: {}", name, ty))
             }
             _ => Some(param_name(a)),
         }
