@@ -1,4 +1,4 @@
-"""pyrox.signature 与 pyrox.depends 的单元测试。
+"""pyrox._signature 与 pyrox._depends 的单元测试。
 
 测试环境里没有 Rust 引擎，这里用 :class:`FakeRequest` 模拟引擎传给 handler 的 Request
 代理对象；宿主模块 ``pyrox_host`` 用 ``conftest.py`` 里的 fixture 模拟。
@@ -15,7 +15,7 @@ import json
 import pytest
 from pydantic import BaseModel
 
-from pyrox import (
+from pyrox.http import (
     DependsMarker,
     InvalidParameter,
     MissingParameter,
@@ -167,7 +167,7 @@ def test_compile_is_idempotent():
 
 def test_request_class_is_only_a_marker():
     """Request 只用于类型注解，不会在运行期实例化。"""
-    assert Request.__module__ == "pyrox.signature"
+    assert Request.__module__ == "pyrox._signature"
 
 
 # ---------------------------------------------------------------------------

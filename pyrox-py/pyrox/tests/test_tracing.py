@@ -1,4 +1,4 @@
-"""pyrox.tracing 的单元测试。
+"""pyrox.http 中追踪函数的单元测试。
 
 覆盖五类场景：
 
@@ -27,15 +27,15 @@ from contextlib import contextmanager
 
 import pytest
 
-import pyrox
-from pyrox import (
+import pyrox.http
+from pyrox.http import (
     current_span_id,
     current_trace_id,
     current_traceparent,
     span,
     start_span,
 )
-from pyrox.tracing import _NoopSpan, _otel_trace
+from pyrox.http import _NoopSpan, _otel_trace
 
 from .conftest import PARENT_SPAN_ID, TRACE_ID, TRACEPARENT
 
@@ -94,7 +94,7 @@ def spy_tracer(monkeypatch):
     if trace is None:
         pytest.skip("需要 opentelemetry-api")
     spy = _SpyTracer(trace)
-    monkeypatch.setattr(pyrox.tracing, "_tracer", spy)
+    monkeypatch.setattr(pyrox.http, "_tracer", spy)
     return spy
 
 
@@ -104,12 +104,12 @@ def spy_tracer(monkeypatch):
 
 
 def test_public_exports():
-    """追踪函数可以从包顶层导入，并且都在 ``__all__`` 里。"""
+    """追踪函数从 pyrox.http 导入，并且都在 ``__all__`` 里。"""
+    import pyrox.http
+
     for name in ("current_traceparent", "start_span", "span", "current_trace_id", "current_span_id"):
-        assert hasattr(pyrox, name)
-        assert name in pyrox.__all__
-    # 原有的配置模型保持不变。
-    assert "GatewayConfig" in pyrox.__all__
+        assert hasattr(pyrox.http, name)
+        assert name in pyrox.http.__all__
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +157,7 @@ def test_api_only_tracer_yields_non_recording_span():
         import sys
         sys.path.insert(0, {source_root!r})
         from opentelemetry import trace
-        from pyrox import span, start_span, current_trace_id, current_span_id
+        from pyrox.http import span, start_span, current_trace_id, current_span_id
 
         sp = start_span("x")
         assert isinstance(sp, trace.Span)
@@ -476,11 +476,11 @@ def test_current_ids_format(no_host, exporter):
 @pytest.fixture
 def without_opentelemetry(monkeypatch):
     """让模块以为 opentelemetry-api 没有安装。"""
-    monkeypatch.setattr(pyrox.tracing, "_trace_module", None)
-    monkeypatch.setattr(pyrox.tracing, "_trace_missing", True)
-    monkeypatch.setattr(pyrox.tracing, "_tracer", None)
+    monkeypatch.setattr(pyrox.http, "_trace_module", None)
+    monkeypatch.setattr(pyrox.http, "_trace_missing", True)
+    monkeypatch.setattr(pyrox.http, "_tracer", None)
     yield
-    monkeypatch.setattr(pyrox.tracing, "_tracer", None)
+    monkeypatch.setattr(pyrox.http, "_tracer", None)
 
 
 def test_noop_span_when_opentelemetry_is_missing(no_host, without_opentelemetry):
@@ -538,7 +538,7 @@ def test_import_without_opentelemetry_installed():
         sys.modules["opentelemetry"] = None  # 让 import opentelemetry 直接失败
         import pyrox
         assert pyrox.__file__.startswith({source_root!r})
-        from pyrox import span, start_span, current_trace_id, current_span_id, current_traceparent
+        from pyrox.http import span, start_span, current_trace_id, current_span_id, current_traceparent
         assert current_traceparent() is None
         assert current_trace_id() is None and current_span_id() is None
         with span("x", key="value") as sp:

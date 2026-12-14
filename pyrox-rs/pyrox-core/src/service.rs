@@ -307,16 +307,17 @@ impl PyroxService {
 
 
 
-/// 参数绑定失败时，由 pyrox.error_response 生成 400 或 422 的响应；其他异常按 500 处理。
+/// 参数绑定失败时，由 pyrox._signature.error_response 生成 400 或 422 的响应；其他异常按 500 处理。
 fn parameter_error_response(err: &PyErr) -> Response<Body> {
     let mapped = Python::attach(|py| -> PyResult<Option<(u16, Vec<u8>)>> {
-        let pyrox = py.import("pyrox")?;
-        let base = pyrox.getattr("ParameterError")?;
+        // 引擎与 Python 的契约：pyrox._signature 暴露 ParameterError 与 error_response。
+        let sig = py.import("pyrox._signature")?;
+        let base = sig.getattr("ParameterError")?;
         let is_parameter_error = err.matches(py, &base)?;
         if !is_parameter_error {
             return Ok(None);
         }
-        let resp = pyrox.call_method1("error_response", (err.clone_ref(py),))?;
+        let resp = sig.call_method1("error_response", (err.clone_ref(py),))?;
         let triple = resp.call_method0("to_http")?;
         let status: i64 = triple.get_item(0)?.extract()?;
         let body: Vec<u8> = triple.get_item(2)?.extract()?;

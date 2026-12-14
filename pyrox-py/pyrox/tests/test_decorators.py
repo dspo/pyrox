@@ -2,7 +2,8 @@
 
 import pytest
 
-from pyrox import Filter, Route, collect_routes, get, post
+from pyrox.http import Filter, collect_routes, get, post
+from pyrox.gateway import Route
 
 
 class AuthFilter:
