@@ -55,7 +55,7 @@ pub fn sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
             let mut inner = m.clone();
             inner.sig.ident = quote::format_ident!("{}_impl", m.sig.ident);
             inner.vis = syn::Visibility::Inherited;
-            inner.attrs.retain(|a| !a.path().is_ident("pyo3"));
+            inner.attrs.retain(|a| !a.path().is_ident("pyo3") && !a.path().is_ident("py_type"));
             originals.push(inner);
             wrapped.push(wrap_async_method(m));
             wrapped_src.push(m.clone());
