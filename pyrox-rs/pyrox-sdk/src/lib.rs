@@ -372,7 +372,7 @@ fn py_args_list(inputs: Vec<syn::FnArg>) -> String {
 fn py_signature_native(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
     let name = m.sig.ident.to_string();
     if name == "new" {
-        return Some(format!("def __init__({}) -> None: ...", [vec!["self".to_string()], py_params_py(m).trim_start_matches(", ").to_string()].concat().join(", ")));
+        return Some(format!("def __init__(self{}) -> None: ...", py_params_py(m)));
     }
     let prefix = if is_async { "async def" } else { "def" };
     let ret = match &m.sig.output {
