@@ -182,6 +182,7 @@ fn type_name(ty: &syn::Type) -> String {
 /// 把一个方法签名转为 Python 存根中的一行。参数与返回值统一映射为 Any：
 /// Rust 类型与 Python 类型的精确对应由 PyO3 的转换规则决定，Any 是准确的上界。
 fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
+    eprintln!("PYROX_DEBUG {} attrs={}", m.sig.ident, m.attrs.len());
     // 对 Python 可见的参数：跳过 self 与 PyO3 注入的 `py: Python`（它不出现在 Python 侧）。
     // 参数类型从 Rust 注解映射，让存根精确而不是全部 Any。
     let visible: Vec<String> = m.sig.inputs.iter().filter_map(|a| {
