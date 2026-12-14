@@ -114,7 +114,9 @@ fn sdk_dir_name(dir: &Path) -> String {
 /// Python 侧的模块名：`[tool.maturin] module-name`，缺省时用目录名。
 fn module_name(dir: &Path) -> String {
     let text = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap_or_default();
-    util::toml_string_value(&text, "tool.maturin", "module-name").unwrap_or_else(|| sdk_dir_name(dir))
+    // module-name 可能是 "pkg._native"（编译模块），Python 侧的包名是 pkg。
+    let full = util::toml_string_value(&text, "tool.maturin", "module-name").unwrap_or_else(|| sdk_dir_name(dir));
+    full.split('.').next().unwrap_or(&full).to_string()
 }
 
 /// 目录中最新的 wheel 文件。
