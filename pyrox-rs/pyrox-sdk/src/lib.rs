@@ -197,7 +197,7 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
                     if !attr.path().is_ident("py_type") { return None; }
                     match &attr.meta {
                         syn::Meta::NameValue(nv) => {
-                            if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = nv.value { Some(s.value()) } else { None }
+                            if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(ref s), .. }) = nv.value { Some(s.value()) } else { None }
                         }
                         _ => None,
                     }
