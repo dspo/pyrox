@@ -52,8 +52,10 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
     let dir = std::path::Path::new(&manifest).join("python").join(&module);
     std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
     let path = dir.join("_types.pyi");
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-    existing = remove_block(&existing, &name.to_string());
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    // 剥掉旧的文件头（每次重新生成只写一次）与同名类型的旧块。
+    let existing: String = raw.lines().filter(|l| !l.starts_with("from typing import")).map(|l| format!("{l}\n")).collect();
+    let existing = remove_block(&existing, &name.to_string());
     let block = format!(
         "class {}{}(TypedDict):\n    \"\"\"由 PyTypedDict 宏生成，对应 Rust 的 `{}`。\"\"\"\n{}",
         name, generic_decl, name, fields_src
