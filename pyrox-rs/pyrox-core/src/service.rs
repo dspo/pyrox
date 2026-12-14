@@ -458,8 +458,9 @@ async fn serve_static(dir: &crate::topology::StaticDir, path: &str) -> Response<
         return plain(StatusCode::FORBIDDEN, "error=forbidden");
     }
     let rel = decoded.trim_start_matches('/');
+    // 空路径对应目录下的 index.html；以 / 结尾或解析到目录时也取其中的 index.html。
     let mut file = if rel.is_empty() { dir.directory.join("index.html") } else { dir.directory.join(rel) };
-    if path.ends_with('/') || file.is_dir() {
+    if file.is_dir() {
         file = file.join("index.html");
     }
     let Ok(bytes) = tokio::fs::read(&file).await else {
