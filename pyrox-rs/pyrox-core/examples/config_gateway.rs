@@ -14,7 +14,7 @@ async fn upstream(State(port): State<u16>, headers: HeaderMap) -> Response {
 
 fn main() {
     // 业务代码目录由 ConfigSource 加入 sys.path；pyrox 包安装在 .venv 中。
-    let project = "../spike";
+    let project = "/Users/chenzhongrun/projects/dspo/pyrox/spike";
     let engine = pyrox_core::Engine::new(project, "127.0.0.1:8080")
         .app_dir("examples/project/app")
         .config("examples/project/config", "gateway_config")
