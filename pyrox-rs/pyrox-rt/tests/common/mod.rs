@@ -15,12 +15,19 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyModule};
 use pyrox_rt::InterpreterPaths;
 
-/// spike 的虚拟环境；workspace 的 `.cargo/config.toml` 把它设为 `PYO3_PYTHON`。
-pub const VENV: &str = "/Users/chenzhongrun/projects/dspo/pyrox/spike/.venv";
+/// 虚拟环境目录：由 `PYO3_PYTHON`（指向 `<venv>/bin/python`）推导，CI 与本地共用同一逻辑。
+pub fn venv() -> PathBuf {
+    let python = std::env::var("PYO3_PYTHON").expect("未设置 PYO3_PYTHON");
+    Path::new(&python)
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .expect("PYO3_PYTHON 应指向 <venv>/bin/python")
+}
 
 /// 解释器路径：从 venv 的 `pyvenv.cfg` 推导。
 pub fn paths() -> InterpreterPaths {
-    InterpreterPaths::from_venv(Path::new(VENV)).expect("解析 .venv 失败")
+    InterpreterPaths::from_venv(&venv()).expect("解析 .venv 失败")
 }
 
 /// 初始化解释器（幂等），并返回路径。

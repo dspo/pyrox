@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 
 use pyrox_rt::InterpreterPaths;
 
-use common::{init_interpreter, VENV};
+use common::init_interpreter;
 
 /// `from_venv` 能从 `pyvenv.cfg` 读出 home，并定位到 site-packages 与 venv 的 python。
 // 注：涉及 Python 代码执行的用例（initialize_sets_prefix_and_executable、initialize_can_import_encodings、initialize_can_import_numpy_from_venv、initialize_is_idempotent）
@@ -19,8 +19,8 @@ use common::{init_interpreter, VENV};
 // 在 cargo test 的框架下，每个测试函数各自创建事件循环后导入模块会死锁。
 #[test]
 fn from_venv_resolves_home_site_packages_and_python() {
-    let venv = Path::new(VENV);
-    let paths = InterpreterPaths::from_venv(venv).expect("from_venv 应成功");
+    let venv = common::venv();
+    let paths = InterpreterPaths::from_venv(&venv).expect("from_venv 应成功");
 
     // home 来自 pyvenv.cfg 的 `home = <dir>/bin`，取其上级目录作为解释器根目录。
     let cfg = std::fs::read_to_string(venv.join("pyvenv.cfg")).unwrap();
