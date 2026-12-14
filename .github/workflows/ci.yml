@@ -20,10 +20,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: 创建虚拟环境
+        # pyrox-rt 的测试从 PYO3_PYTHON 指向的 venv 推导解释器路径，需要一个真实的 venv。
+        run: python -m venv /opt/pyrox-venv
       - name: 编译与单元测试
         working-directory: pyrox-rs
         env:
-          PYO3_PYTHON: ${{ env.pythonLocation }}/bin/python
+          PYO3_PYTHON: /opt/pyrox-venv/bin/python
         run: |
           if [ "${{ matrix.build }}" = "bin" ]; then
             cargo test --workspace --features bin
