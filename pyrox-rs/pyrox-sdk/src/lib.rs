@@ -197,10 +197,9 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
                 // 方法级属性 #[py_type(name = "...")] 按参数名覆盖 Python 侧的类型注解，
                 // 用于 Rust 用 String 承载 JSON 这类没有直接对应的情况。
                 let override_ty = m.attrs.iter().find_map(|attr| {
-                    if !attr.path().is_ident("py_type") { return None; }
-                    let Ok(list) = attr.parse_args::<syn::MetaList>() else { return None };
-                    list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?.into_iter().find_map(|meta| {
-                        if let syn::Meta::NameValue(nv) = meta {
+                    // #[py_type(name = "T", other = "U")]：括号内是逗号分隔的 name = "T"
+                    let list = attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?;
+                    list.into_iter().find_map(|meta| {
                             if nv.path.is_ident(&name) {
                                 if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(ref s), .. }) = nv.value { return Some(s.value()); }
                             }
