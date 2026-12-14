@@ -41,18 +41,6 @@ fn pyrox_core_dependency() -> String {
     }
 }
 
-/// snake_case → CamelCase，用于生成 Rust 类型名。
-fn to_camel(s: &str) -> String {
-    s.split('_')
-        .map(|w| {
-            let mut c = w.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect()
-}
 
 // ---------------------------------------------------------------------------
 // 纯 Python 工程
@@ -293,7 +281,7 @@ async fn multiply(&self, a: i64, b: i64) -> Result<i64, SdkError> {{
 }}
 "#,
         ident = name.ident,
-        class = to_camel(&name.ident)
+        class = "Client"
     )
 }
 
