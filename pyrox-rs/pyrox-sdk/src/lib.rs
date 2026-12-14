@@ -78,7 +78,7 @@ pub fn sdk(attr: TokenStream, item: TokenStream) -> TokenStream {
             #(#wrapped)*
         }
 
-        #[pyo3::pymodule(name = #module_name)]
+        #[pyo3::pymodule(name = "_native")]
         pub fn #module_fn(m: &pyo3::Bound<'_, pyo3::prelude::PyModule>) -> pyo3::PyResult<()> {
             m.add_class::<#self_ty>()?;
             Ok(())
