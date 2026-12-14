@@ -238,7 +238,7 @@ fn py_signature(m: &syn::ImplItemFn, is_async: bool) -> Option<String> {
     }).collect();
     if m.sig.ident == "new" {
         // 可选参数（Option<T>）在 Python 侧有默认值 None。
-        let visible: Vec<String> = m.sig.inputs.iter().skip(1).filter(|a| !is_self(a)).map(|a| match a {
+        let visible: Vec<String> = m.sig.inputs.iter().filter(|a| !is_self(a) && !is_py(a)).map(|a| match a {
             syn::FnArg::Typed(p) => {
                 let name = param_name(a);
                 let ty = typed_dict::py_type(&p.ty);
