@@ -150,26 +150,45 @@ fn wrap_async_method(m: &syn::ImplItemFn) -> proc_macro2::TokenStream {
 /// `build.rs` 把 `OUT_DIR/<module>.pyi` 放到 wheel 能带上的位置。
 fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn], async_fns: &[&syn::ImplItemFn]) {
     let class_name = type_name(self_ty);
-    let mut lines = String::new();
-    lines.push_str(&format!("\"\"\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n\n", class_name));
-    lines.push_str("from typing import Any\n\nfrom ._types import *\n\n");
-    lines.push_str(&format!("class {}:\n", class_name));
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    let dir = std::path::Path::new(&manifest).join("python").join(module_name);
+    std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
+
+    // ---- 存根：精确的类型，供 IDE 与类型检查 ----
+    let mut stub = String::new();
+    stub.push_str(&format!("\""\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n\n", class_name));
+    stub.push_str("from typing import Any\n\nfrom ._types import *\n\n");
+    stub.push_str(&format!("class {}:\n", class_name));
     for m in plain.iter().copied() {
         if let Some(sig) = py_signature(m, false) {
-            lines.push_str(&format!("    {}\n", sig));
+            stub.push_str(&format!("    {}\n", sig));
         }
     }
     for m in async_fns.iter().copied() {
         if let Some(sig) = py_signature(m, true) {
-            lines.push_str(&format!("    {}\n", sig));
+            stub.push_str(&format!("    {}\n", sig));
         }
     }
-    // 直接写到 crate 的 python/<module>/ 下：maturin 按 python-source 约定把它随 .so 打包。
-    // 不经 OUT_DIR：build.rs 在 rustc 之前运行，那里的文件有先有后，不可靠。
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
-    let dir = std::path::Path::new(&manifest).join("python").join(module_name);
-    std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
-    std::fs::write(dir.join("__init__.pyi"), lines).expect("写入 .pyi 失败");
+    std::fs::write(dir.join("__init__.pyi"), stub).expect("写入 .pyi 失败");
+
+    // ---- 运行时包装：真实的 Python 类，方法体调用 .so 中的原生模块 ----
+    // 这样 IDE 能跳转、补全、查看文档，而不是 Unknown；运行时只多一次属性查找。
+    let mut py = String::new();
+    py.push_str(&format!("\""\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n", class_name));
+    py.push_str("from . import _native\n\n");
+    py.push_str("__all__ = [\"Client\"]\n\n");
+    py.push_str(&format!("class {}:\n", class_name));
+    py.push_str(&format!("    \"\"\"对应 Rust 的 `{}`。方法实现位于编译的扩展模块 _native 中。\"\"\"\n\n", class_name));
+    py.push_str("    def __init__(self, *args, **kwargs):\n");
+    py.push_str(&format!("        self._native = _native.{}(*args, **kwargs)\n\n", class_name));
+    for m in plain.iter().copied().chain(async_fns.iter().copied()) {
+        let name = m.sig.ident.to_string();
+        if name == "new" { continue; }
+        let prefix = if m.sig.asyncness.is_some() { "async " } else { "" };
+        py.push_str(&format!("    {}def {}(self, *args, **kwargs):\n", prefix, name));
+        py.push_str(&format!("        return self._native.{}(*args, **kwargs)\n", name));
+    }
+    std::fs::write(dir.join("__init__.py"), py).expect("写入 .py 失败");
 }
 
 fn type_name(ty: &syn::Type) -> String {
