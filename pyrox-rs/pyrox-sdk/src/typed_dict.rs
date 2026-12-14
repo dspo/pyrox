@@ -100,7 +100,9 @@ pub(crate) fn module_name(manifest: &str) -> String {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("module-name") {
                 if let Some(v) = rest.split_once('=') {
-                    return v.1.trim().trim_matches('"').to_string();
+                    // module-name 可能是 "pkg._native"（编译模块），存根放在包目录 pkg/ 下。
+                    let full = v.1.trim().trim_matches('"').to_string();
+                    return full.split('.').next().unwrap_or(&full).to_string();
                 }
             }
         }
