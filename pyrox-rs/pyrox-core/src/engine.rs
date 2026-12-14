@@ -58,9 +58,50 @@ impl Engine {
     }
 
     /// 加入不参与热更新的静态路由，它们不经过 Python 子框架。
+    ///
+    /// 这些路由优先于 Python 路由匹配。不要在其中设置 `fallback`：引擎会用 Python 服务
+    /// 作为兜底，axum 的 `fallback_service` 是替换语义，自带的 fallback 会被静默覆盖。
+    /// 需要提供静态文件时请用 [`Engine::static_dir`]。不要放入业务路由，它们不会随配置热更新。
     pub fn static_route(mut self, router: Router) -> Self {
         self.static_routes = self.static_routes.merge(router);
         self
+    }
+
+    /// 把一个目录作为前端静态资源提供服务：`index.html` 挂在 `prefix` 上，目录中的文件按相对路径提供。
+    ///
+    /// 用显式路由而不是 `ServeDir` 的 fallback，这样未命中的路径才会落到 Python 路由。
+    /// `index.html` 不存在时什么也不做，只提供 API，便于先开发后端。
+    pub fn static_dir(self, dir: impl AsRef<Path>, prefix: impl AsRef<str>) -> Self {
+        let dir = dir.as_ref().to_path_buf();
+        let prefix = prefix.as_ref().trim_end_matches('/');
+        if !dir.join("index.html").is_file() {
+            return self;
+        }
+        let index = dir.join("index.html");
+        let mut router = Router::new().route(prefix, axum::routing::get_service(tower_http::services::ServeFile::new(&index)));
+        // 目录下的其他文件：递归地按相对路径提供，排除 index.html 本身。
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            for path in files {
+                if path.is_file() && path.file_name().map(|n| n != "index.html").unwrap_or(false) {
+                    let rel = path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                    let route = format!("{prefix}/{rel}");
+                    router = router.route(&route, axum::routing::get_service(tower_http::services::ServeFile::new(&path)));
+                }
+            }
+        }
+        // 子目录（例如 Vite 的 assets/）整体挂载。
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let route = format!("/{name}");
+                    router = router.nest_service(&route, tower_http::services::ServeDir::new(&path));
+                }
+            }
+        }
+        self.static_route(router)
     }
 
     /// 用 Python 声明式配置驱动拓扑，并开启热更新。
@@ -115,6 +156,9 @@ impl Engine {
         let svc_handle = service.0.clone();
         let app: Router = self
             .static_routes
+            // Python 服务作为兜底：静态路由未命中的请求都交给它。
+            // 注意 axum 的 fallback_service 是替换语义，静态路由自带的 fallback 会被覆盖；
+            // 需要静态文件服务时请用 [`Engine::static_dir`]，它用显式路由而非 fallback。
             .fallback_service(service)
             // PyroxService 的错误类型是 Infallible，外层路由器不需要状态。
             .with_state(());
