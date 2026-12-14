@@ -177,7 +177,7 @@ fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn],
     py.push_str(&format!("\"\"\"由 pyrox_sdk 宏生成，勿手改。对应 Rust 的 `{}`。\"\"\"\n\n", class_name));
     py.push_str("from . import _native\n\n__all__ = [\"Client\"]\n\n\n");
     py.push_str(&format!("class {}:\n", class_name));
-    py.push_str(&format!("    \"\"\"对应 Rust 的 `{}`。方法实现位于编译的扩展模块 _native 中。\n\n", class_name));
+    py.push_str(&format!("    \"\"\"对应 Rust 的 `{}`。方法实现位于编译的扩展模块 _native 中。\"\"\"\n\n", class_name));
     py.push_str("    def __init__(self, *args, **kwargs):\n");
     py.push_str(&format!("        self._native = _native.{}(*args, **kwargs)\n", class_name));
     for m in plain.iter().copied().chain(async_fns.iter().copied()) {
