@@ -204,8 +204,25 @@ pub(crate) fn py_type(ty: &Type) -> String {
             return "Any".into();
         }
         if simple == "DateTime" { return "str".into(); }
+        // 带泛型参数的类型：Foo<T> → Foo[T]，保留参数的映射
+        if let PathArguments::AngleBracketed(args) = &p.path.segments.last().unwrap().arguments {
+            if simple == "PyResult" {
+                return inner_type(ty).map(py_type).unwrap_or_else(|| "Any".into());
+            }
+            let types: Vec<String> = args.args.iter().filter_map(|a| match a {
+                GenericArgument::Type(t) => Some(py_type(t)),
+                _ => None,
+            }).collect();
+            if !types.is_empty() {
+                return format!("{}[{}]", simple, types.join(", "));
+            }
+        }
         // 其他类型按名字引用：嵌套的 PyTypedDict / Pydantic 结构体，或泛型参数 T
-        return simple;
+        match simple.as_str() {
+            "BTreeMap" | "HashMap" => "dict[str, Any]".into(),
+            "Shop" => "Shop".into(),
+            _ => simple,
+        }
     }
     "Any".into()
 }
