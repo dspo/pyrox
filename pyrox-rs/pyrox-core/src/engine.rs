@@ -32,11 +32,14 @@ pub struct Engine {
 
 impl Engine {
     /// `project_dir` 需要包含 `.venv`；`listen` 形如 `127.0.0.1:8080`。
-    /// 以当前目录为项目根、`PYROX_LISTEN`（缺省 127.0.0.1:8080）为监听地址构造引擎。
+    /// 以当前目录为项目根、`PYROX_LISTEN`（缺省 127.0.0.1:8080）为监听地址构造引擎，
+    /// 并按目录约定设置业务与配置目录：`app/handlers` 与 `app/config/gateway_config.py`。
     /// 应用入口通常只需要这一行，再链式调用 `.sdk(..)` 与 `.run()`。
     pub fn from_env() -> Self {
         let listen = std::env::var("PYROX_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
         Engine::new(".", listen)
+            .app_dir("app/handlers")
+            .config("app/config", "gateway_config")
     }
 
     pub fn new(project_dir: impl AsRef<Path>, listen: impl Into<String>) -> Self {
