@@ -60,12 +60,9 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
         "class {}{}(TypedDict):\n    \"\"\"由 PyTypedDict 宏生成，对应 Rust 的 `{}`。\"\"\"\n{}",
         name, generic_decl, name, fields_src
     );
-    let mut content = String::new();
-    if existing.trim().is_empty() {
-        content.push_str("from typing import Any, NotRequired, TypedDict\n\n");
-    } else {
-        content.push_str(&existing);
-    }
+    // 文件头每次写入一次；existing 已剥掉旧的文件头。
+    let mut content = String::from("from typing import Any, NotRequired, TypedDict\n\n");
+    content.push_str(&existing);
     content.push_str(&block);
     content.push('\n');
     std::fs::write(&path, content).expect("写入 _types.pyi 失败");
