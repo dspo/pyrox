@@ -218,6 +218,8 @@ Rust 侧用同一个 `Py<PyDict>` 贯穿请求：它既是过滤器的 `ctx["sta
 
 handler 的参数获取有三种方式，按接口形态选择：签名绑定（GET / DELETE 等参数简单、或只关心少数参数的接口，首选）；`Request` 对象（同时关心头、体、查询、客户端地址的接口）；`ctx: dict`（以表单为主的接口，少见）。
 
+`BackgroundTasks` 由 handler 以参数注入，`add_task(fn, *args, **kwargs)` 登记的任务在 handler 返回后提交到事件循环（`asyncio.create_task`），因此响应先发出、任务随后执行；handler 抛异常时任务不会提交。任务中的异常记录到 logger，不影响响应。
+
 依赖（`Depends(fn)`）的签名与 handler 用同一套规则编译，因此可以嵌套——依赖声明自己的依赖，也使用参数标记。同一请求中相同的依赖函数只执行一次（`use_cache=False` 关闭），结果缓存在请求上下文中。生成器函数作为依赖时是 `yield` 依赖：`yield` 之前在请求开始时执行，之后的清理代码在 handler 返回后、响应发出前逆序执行，异常路径也执行。依赖中抛 `HTTPException` 直接结束请求。
 
 签名绑定用与 FastAPI 同名同形的参数标记声明来源与约束：`Annotated[int, Query(ge=1, le=100)]`、`Annotated[str | None, Header(alias="X-Token")]`、`Annotated[str, Body()]`、`Annotated[User, Depends(current_user)]`。参数标记（`pyrox._params.ParamMarker`）与依赖标记（`DependsMarker`）并列：依赖是完全自定义的提取函数，参数标记只改变查找位置与约束，值的类型仍来自注解。约束在加载期用 Pydantic 编译成 `TypeAdapter`，运行期只有一次 `validate_python`；违反约束抛 `ConstraintViolation`，`detail` 是 Pydantic 的错误描述。不写标记时基础类型先查路径参数再查查询参数，Pydantic 模型是请求体。

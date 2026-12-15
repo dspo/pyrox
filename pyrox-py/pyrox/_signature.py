@@ -23,7 +23,7 @@ import pydantic
 
 
 __all__ = [
-    "compile_handler", "compile_response_model", "ResponseValidationError",
+    "compile_handler", "compile_response_model", "ResponseValidationError", "BackgroundTasks",
     "apply_exception_handlers",
     "error_response",
     "ParameterError",
@@ -201,6 +201,73 @@ def _convert(name: str, raw: str, target: Any) -> Any:
 def _step_request() -> Extractor:
     async def extract(req: Any, context: dict[str, Any]) -> Any:
         return req
+
+    return extract
+
+
+class BackgroundTasks:
+    """响应发出之后执行的任务，与 FastAPI 的 ``BackgroundTasks`` 一致。
+
+    .. code-block:: python
+
+        @app.post("/notify")
+        async def notify(tasks: BackgroundTasks, body: Notification) -> dict:
+            save(body)
+            tasks.add_task(send_email, body.email)   # 响应发出后执行，不阻塞响应
+            return {"ok": True}
+
+    任务在 handler 返回、响应已经发出之后才开始执行；handler 抛异常时不会执行。
+    任务中的异常记录到 ``pyrox`` logger，不影响响应。同步函数与 async 函数都可以。
+    """
+
+    __slots__ = ("_jobs",)
+
+    def __init__(self) -> None:
+        self._jobs: list[tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]] = []
+
+    def add_task(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        """登记一个任务：``func(*args, **kwargs)``，在响应发出后执行。"""
+        if not callable(func):
+            raise TypeError(f"background task must be callable: {func!r}")
+        self._jobs.append((func, args, kwargs))
+
+    def __pyrox_submit__(self) -> int:
+        """把登记的任务提交到事件循环；返回提交的数量。由 handler 的包装函数在响应前调用。"""
+        import asyncio
+        import logging
+
+        submitted = 0
+        for func, args, kwargs in self._jobs:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                logging.getLogger("pyrox").error("background task skipped: no running event loop")
+                break
+            loop.create_task(self._run(func, args, kwargs))
+            submitted += 1
+        self._jobs.clear()
+        return submitted
+
+    @staticmethod
+    async def _run(func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        import logging
+
+        try:
+            result = func(*args, **kwargs)
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            logging.getLogger("pyrox").exception("background task failed: %s", getattr(func, "__name__", func))
+
+
+def _step_background(context_key: str = "__background__") -> Extractor:
+    """注入 BackgroundTasks：同一请求中多个参数共享同一个实例，登记到 context 供包装函数提交。"""
+    async def extract(req: Any, context: dict[str, Any]) -> Any:
+        tasks = context.get(context_key)
+        if tasks is None:
+            tasks = BackgroundTasks()
+            context[context_key] = tasks
+        return tasks
 
     return extract
 
@@ -450,6 +517,15 @@ def _is_request(annotation: Any) -> bool:
     return getattr(annotation, "__name__", None) == "Request"
 
 
+def _is_background_tasks(annotation: Any) -> bool:
+    """注解是 :class:`BackgroundTasks`，或名称为 ``BackgroundTasks`` 的未解析字符串注解。"""
+    if annotation is BackgroundTasks:
+        return True
+    if isinstance(annotation, str):
+        return annotation.strip() == "BackgroundTasks"
+    return getattr(annotation, "__name__", None) == "BackgroundTasks"
+
+
 def _is_response(annotation: Any) -> bool:
     """注解是 :class:`pyrox.http.Response`，或名称为 ``Response`` 的未解析字符串注解。"""
     from pyrox.http import Response
@@ -521,6 +597,10 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
     # 2a. 请求上下文：依赖的 ``context: dict`` 参数（``ctx["state"]`` 的载体），与 req 同样注入。
     if name in ("context", "ctx") and (annotation is _EMPTY or annotation is dict or typing.get_origin(annotation) is dict):
         return _step_context()
+
+    # 2c. BackgroundTasks 注入：响应发出后执行的任务。
+    if _is_background_tasks(annotation):
+        return _step_background()
 
     # 2b. Response 对象注入：handler 设置响应头与状态码，返回字典时合并。
     if _is_response(annotation):
@@ -800,7 +880,11 @@ def _compile_callable(fn: types.FunctionType, role: str, *, route_dependencies: 
             result = original(**kwargs)
             if hasattr(result, "__await__"):  # 协程或 Future；同步 handler 直接返回
                 result = await result
-            return _merge_response(result, kwargs.get(response_param)) if response_param else result
+            merged = _merge_response(result, kwargs.get(response_param)) if response_param else result
+            tasks = context.get("__background__")
+            if tasks is not None and tasks._jobs:
+                tasks.__pyrox_submit__()
+            return merged
 
     wrapper.__name__ = fn_name
     wrapper.__qualname__ = f"pyrox_{role}({getattr(fn, '__qualname__', fn_name)})"

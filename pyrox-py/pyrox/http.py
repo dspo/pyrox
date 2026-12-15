@@ -41,6 +41,7 @@ from pyrox._signature import (
     compile_response_model,
     error_response,
     ResponseValidationError,
+    BackgroundTasks,
 )
 from pyrox._params import Body, Cookie, File, Form, Header, ParamMarker, Path, Query  # noqa: F401
 
@@ -76,7 +77,7 @@ __all__ = [
     # 参数标记与依赖：与 FastAPI 同名同形
     "Query", "Path", "Header", "Cookie", "Body", "Form", "File", "UploadFile", "Depends",
     "depends", "state", "header", "auth_subject", "client_ip", "trace_id", "DependsMarker",
-    "HTTPException", "ConstraintViolation", "ResponseValidationError",
+    "HTTPException", "ConstraintViolation", "ResponseValidationError", "BackgroundTasks",
     # 链路追踪
     "span", "start_span", "current_trace_id", "current_span_id", "current_traceparent",
     # 错误

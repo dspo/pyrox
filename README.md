@@ -192,6 +192,24 @@ async def me(user: Annotated[dict, Depends(get_user)], db: Annotated[dict, Depen
 - **`yield` 依赖**：生成器函数，`yield` 之前是获取资源，之后是清理；handler 抛异常时也会清理。
 - **短路**：依赖中抛 `HTTPException` 直接结束请求，handler 不会执行。
 
+## 后台任务
+
+响应发出之后才执行的任务，例如发邮件、写审计日志：
+
+```python
+from pyrox.http import App, BackgroundTasks
+
+app = App()
+
+@app.post("/notify")
+async def notify(tasks: BackgroundTasks, body: Notification) -> dict:
+    save(body)
+    tasks.add_task(send_email, body.email)   # 响应发出后执行，不阻塞响应
+    return {"ok": True}
+```
+
+任务在 handler 返回、响应已经发出后开始执行；handler 抛异常时不会执行。同步函数与 async 函数都可以，任务中的异常记录到 `pyrox` logger，不影响响应。
+
 ## 过滤器
 
 过滤器按阶段介入请求生命周期，与 APISIX 的插件同构：一个类，按阶段命名方法。

@@ -1320,3 +1320,74 @@ def test_response_injection_coexists_with_body():
     r1 = run(compile_handler(with_field)(FakeRequest(body=FakeBody({"name": "a"}))))
     assert r1.to_http()[1]["X-A"] == "1"
     assert run(compile_handler(with_model)(FakeRequest(body=FakeBody({"limit": 5})))) == {"limit": 5}
+
+
+# ---------------------------------------------------------------------------
+# BackgroundTasks：响应发出后执行
+# ---------------------------------------------------------------------------
+
+from pyrox._signature import BackgroundTasks as _BackgroundTasks  # noqa: E402
+
+_bg_log: list[str] = []
+
+
+async def _bg_ok(x: int, *, tag: str = "") -> None:
+    _bg_log.append(f"ok:{x}:{tag}")
+
+
+def _bg_sync(x: str) -> None:
+    _bg_log.append(f"sync:{x}")
+
+
+async def _bg_fail() -> None:
+    raise RuntimeError("boom")
+
+
+async def _bg_handler(tasks: _BackgroundTasks, n: _Annotated2[int, _Query2(ge=0)]) -> dict:
+    tasks.add_task(_bg_ok, n, tag="a")
+    tasks.add_task(_bg_ok, n)              # 同一参数可以多次登记
+    tasks.add_task(_bg_sync, "s")
+    tasks.add_task(_bg_fail)               # 异常被记录，不影响其他任务
+    return {"n": n}
+
+
+def test_background_tasks_run_after_response():
+    """任务在 handler 返回后提交到事件循环；同步与 async 任务都执行；异常不影响其他任务。"""
+    import asyncio
+
+    from pyrox._signature import compile_handler
+
+    _bg_log.clear()
+    wrapped = compile_handler(_bg_handler)
+    result = asyncio.run(_run_and_drain(wrapped, FakeRequest(query={"n": "7"})))
+    assert result == {"n": 7}  # 响应不受任务影响
+    assert sorted(_bg_log) == ["ok:7:", "ok:7:a", "sync:s"]
+
+
+async def _run_and_drain(wrapped, req):
+    """handler 返回后，让事件循环把已提交的后台任务跑完。"""
+    result = await wrapped(req)
+    await asyncio.sleep(0.01)
+    return result
+
+
+async def _bg_failing_handler(tasks: _BackgroundTasks) -> dict:
+    tasks.add_task(_bg_ok, 0)
+    raise RuntimeError("handler failed")
+
+
+def test_background_tasks_not_run_when_handler_raises():
+    """handler 抛异常时不会执行后台任务。"""
+    import asyncio
+
+    from pyrox._signature import compile_handler
+
+    _bg_log.clear()
+    with pytest.raises(RuntimeError):
+        asyncio.run(compile_handler(_bg_failing_handler)(FakeRequest()))
+    assert _bg_log == []  # handler 没有返回，任务从未提交
+
+
+def test_background_task_rejects_non_callable():
+    with pytest.raises(TypeError):
+        _BackgroundTasks().add_task(42)
