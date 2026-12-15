@@ -47,8 +47,8 @@ fn pyrox_core_dependency() -> String {
 // ---------------------------------------------------------------------------
 
 pub fn gitignore() -> &'static str {
-    ".venv/\n__pycache__/\n*.pyc\ndist/\ntarget/\n.mt-token.json\n"
-}
+        include_str!("../templates/.gitignore")
+    }
 
 /// 纯 Python 工程的 `pyproject.toml`。
 pub fn pyproject_python(name: &Names) -> String {
@@ -72,66 +72,16 @@ pub fn pyproject_maturin_sections(_name: &Names) -> &'static str {
 }
 
 pub fn gateway_config_py() -> &'static str {
-    r#""""声明式拓扑：修改本文件或 app/ 下的代码后，引擎会自动重新加载。
-
-路由有两种等价的写法：在 app/handlers/views.py 里用 @get / @post 装饰器声明，
-或者在这里显式定义 Route -> Upstream。两种可以混用。
-"""
-from pyrox import GatewayConfig, Route, Upstream, collect_routes
-
-from handlers import views
-
-CONFIG = GatewayConfig(routes=[
-    *collect_routes(views),  # 装饰器声明的路由
-])
-"#
-}
+        include_str!("../templates/gateway_config.py")
+    }
 
 pub fn handlers_py() -> &'static str {
-    r#""""业务 handler。修改本文件后引擎会自动重新加载，无需重启。"""
-from pyrox import get
-
-
-@get("/api/hello")
-async def hello(name: str = "world") -> dict:
-    """路径参数与查询参数按签名绑定：name 来自 ?name=...，类型由注解保证。"""
-    return {"message": f"hello, {name}"}
-
-
-@get("/api/echo/{tag}")
-async def echo(tag: str, verbose: bool = False) -> dict:
-    """{tag} 是路径参数；verbose 从查询字符串解析为布尔值。"""
-    return {"tag": tag, "verbose": verbose}
-"#
-}
+        include_str!("../templates/views.py")
+    }
 
 pub fn test_app_py() -> &'static str {
-    r#""""端到端测试：先 pyrox serve 启动服务，再运行 pytest。"""
-import json
-import urllib.parse
-import urllib.request
-
-BASE = "http://127.0.0.1:8080"
-
-
-def get(path: str, **params) -> dict:
-    query = urllib.parse.urlencode(params)
-    with urllib.request.urlopen(f"{BASE}{path}?{query}", timeout=5) as resp:
-        return json.loads(resp.read())
-
-
-def test_hello_default():
-    assert get("/api/hello") == {"message": "hello, world"}
-
-
-def test_hello_with_name():
-    assert get("/api/hello", name="pyrox") == {"message": "hello, pyrox"}
-
-
-def test_path_and_query_params():
-    assert get("/api/echo/red", verbose="true") == {"tag": "red", "verbose": True}
-"#
-}
+        include_str!("../templates/test_app.py")
+    }
 
 // ---------------------------------------------------------------------------
 // 混合工程：宿主 + SDK crate
@@ -139,151 +89,81 @@ def test_path_and_query_params():
 
 /// 宿主的 `Cargo.toml`。
 pub fn cargo_toml(name: &Names) -> String {
-    format!(
-        r#"[package]
-name = "{name}"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
-
-[[bin]]
-name = "{name}"
-path = "src/main.rs"
-required-features = ["bin"]
-
-[features]
-default = ["bin"]
-bin = ["pyo3/auto-initialize"]
-
-[dependencies]
-{pyrox_core}
-pyrox-rt = {{ git = "https://github.com/dspo/pyrox", branch = "main", default-features = false }}
-pyo3 = {{ version = "0.30", default-features = false, features = ["serde"] }}
-thiserror = "2"
-{ident}_sdk = {{ path = "crates/{ident}_sdk" }}
-"#,
-        name = name.name,
-        ident = name.ident,
-        pyrox_core = pyrox_core_dependency()
-    )
-}
+        fill(
+            include_str!("../templates/Cargo.toml"),
+            &[
+                ("name", &name.name),
+                ("ident", &name.ident),
+                ("pyrox_core", &pyrox_core_dependency()),
+                ("class", "Client"),
+            ],
+        )
+    }
 
     /// 宿主的 `src/main.rs`：声明 SDK，启动引擎。
     pub fn main_rs(name: &Names) -> String {
-        format!(
-            r#"//! 应用入口：声明 SDK，启动引擎。路由与业务代码在 app/ 下，由 Python 编写。
-
-fn main() {{
-    if let Err(e) = pyrox::Engine::from_env().sdk({ident}::SDK).run() {{
-        eprintln!("{{e}}");
-        std::process::exit(1);
-    }}
-}}
-"#,
-            ident = name.ident
+        fill(
+            include_str!("../templates/src/main.rs"),
+            &[
+                ("name", &name.name),
+                ("ident", &name.ident),
+                ("pyrox_core", &pyrox_core_dependency()),
+                ("class", "Client"),
+            ],
         )
     }
 
 /// 宿主的 `src/lib.rs`：转交 SDK crate 的注册信息。
 pub fn lib_rs(name: &Names) -> String {
-    format!(
-        r#"//! 宿主的库：把 SDK crate 的注册信息转交给 main.rs。
-//! SDK 本身在 crates/{ident}_sdk/ 中，用 #[pyrox::sdk] 暴露给 Python。
-
-pub use {ident}_sdk::SDK;
-"#,
-        ident = name.ident
-    )
-}
+        fill(
+            include_str!("../templates/src/lib.rs"),
+            &[
+                ("name", &name.name),
+                ("ident", &name.ident),
+                ("pyrox_core", &pyrox_core_dependency()),
+                ("class", "Client"),
+            ],
+        )
+    }
 
 /// SDK crate 的 `Cargo.toml`。
 pub fn sdk_cargo_toml(name: &Names) -> String {
-    format!(
-        r#"[package]
-name = "{ident}_sdk"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
-
-[dependencies]
-pyrox = {{ git = "https://github.com/dspo/pyrox", branch = "main" }}
-pyrox-rt = {{ git = "https://github.com/dspo/pyrox", branch = "main", default-features = false }}
-pyo3 = {{ version = "0.30", default-features = false, features = ["serde"] }}
-thiserror = "2"
-"#,
-        ident = name.ident
-    )
-}
+        fill(
+            include_str!("../templates/sdk/Cargo.toml"),
+            &[
+                ("name", &name.name),
+                ("ident", &name.ident),
+                ("pyrox_core", &pyrox_core_dependency()),
+                ("class", "Client"),
+            ],
+        )
+    }
 
 /// SDK crate 的 `pyproject.toml`，供 maturin 构建与 `cargo pyrox develop` 识别。
 pub fn sdk_pyproject_toml(name: &Names) -> String {
-    format!(
-        r#"[build-system]
-requires = ["maturin>=1.0,<2.0"]
-build-backend = "maturin"
-
-[project]
-name = "{ident}-sdk"
-version = "0.1.0"
-requires-python = ">=3.14"
-
-[tool.maturin]
-module-name = "{ident}_sdk._native"
-python-source = "python"
-"#,
-        ident = name.ident
-    )
-}
+        fill(
+            include_str!("../templates/sdk/pyproject.toml"),
+            &[
+                ("name", &name.name),
+                ("ident", &name.ident),
+                ("pyrox_core", &pyrox_core_dependency()),
+                ("class", "Client"),
+            ],
+        )
+    }
 
 /// SDK crate 的 `src/lib.rs`：用宏把 Rust 方法变成 Python 模块。
 pub fn sdk_lib_rs(name: &Names) -> String {
-    format!(
-        r#"//! 暴露给 Python 的 SDK：Python 侧 `import {ident}_sdk` 即可调用。
-//! 存根由宏生成，IDE 可补全；运行时方法体在编译的 _native 模块中。
-
-use pyo3::prelude::*;
-
-/// SDK 的错误类型。实现 Into<PyErr> 后，宏会把它转成 Python 异常。
-#[derive(Debug, thiserror::Error)]
-pub enum SdkError {{
-#[error("sdk error: {{0}}")]
-Other(String),
-}}
-
-impl From<SdkError> for PyErr {{
-fn from(e: SdkError) -> Self {{
-    pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
-}}
-}}
-
-#[pyrox::class]
-#[derive(Clone)]
-pub struct {class} {{
-factor: i64,
-}}
-
-#[pyrox::sdk(name = "{ident}_sdk")]
-impl {class} {{
-#[new]
-#[pyo3(signature = (factor=None))]
-fn new(factor: Option<i64>) -> PyResult<Self> {{
-    Ok({class} {{ factor: factor.unwrap_or(1) }})
-}}
-
-/// 示例：Python 侧 `await sdk.multiply(3, 4)`。
-async fn multiply(&self, a: i64, b: i64) -> Result<i64, SdkError> {{
-    Ok(a * b * self.factor)
-}}
-}}
-"#,
-        ident = name.ident,
-        class = "Client"
-    )
-}
+        fill(
+            include_str!("../templates/sdk/src/lib.rs"),
+            &[
+                ("name", &name.name),
+                ("ident", &name.ident),
+                ("pyrox_core", &pyrox_core_dependency()),
+                ("class", "Client"),
+            ],
+        )
+    }
 
     /// SDK crate 的 `Cargo.toml`。
 pub fn adopt_readme() -> String {
@@ -342,4 +222,14 @@ pub fn write_files(root: &Path, files: &[(&str, &str)], skip_existing: bool) -> 
         util::write_file(&path, content)?;
     }
     Ok(skipped)
+}
+
+/// 用键值对替换模板中的 `{{key}}` 占位符。模板文件是纯内容，不经过 format!，
+/// 因此 Cargo.toml 中的 `{}` 等字面量不需要转义。
+fn fill(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in replacements {
+        out = out.replace(&format!("{{{{{key}}}}}"), value);
+    }
+    out
 }

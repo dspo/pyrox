@@ -18,7 +18,7 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pyrox._signature import compile_handler
-from pyrox.http import Filter  # 字段类型需要；不在 __all__ 中，开发者从 pyrox.http 导入
+from pyrox.http import Filter, ROUTE_ATTR  # 字段类型与装饰器元数据的契约；开发者从 pyrox.http 导入
 
 
 __all__ = ["GatewayConfig", "Node", "Route", "Service", "Upstream", "WeightedTarget"]
@@ -31,7 +31,7 @@ _METHOD_TOKEN_RE = re.compile(rf"^{_TCHAR}+$")
 
 
 __all__ = [
-    "GatewayConfig", "Route", "Service", "Upstream", "Node", "WeightedTarget",
+    "GatewayConfig", "Route", "Service", "Upstream", "Node", "WeightedTarget", "collect_routes",
 ]
 
 
@@ -208,6 +208,36 @@ class Route(BaseModel):
         """"service" 是否就是由 "self.upstream" 派生出来的匿名 Service。"""
         targets = service.targets
         return len(targets) == 1 and targets[0].upstream == self.upstream
+
+
+def collect_routes(*modules_or_objs: object) -> list[Route]:
+    """从模块或类中收集所有被装饰的 handler，转为 Route 列表。
+
+    传入模块时扫描其顶层函数；传入对象时扫描其属性。顺序与源码中的定义顺序一致。
+    """
+    import inspect
+
+    routes: list[Route] = []
+    seen: set[int] = set()
+    for target in modules_or_objs:
+        members = inspect.getmembers(target) if inspect.ismodule(target) or inspect.isclass(target) else [(None, target)]
+        for _, obj in members:
+            if not callable(obj) or id(obj) in seen:
+                continue
+            meta = getattr(obj, ROUTE_ATTR, None)
+            if meta is None:
+                continue
+            seen.add(id(obj))
+            routes.append(
+                Route(
+                    path=meta["path"],
+                    methods=meta["methods"],
+                    filters=meta["filters"],
+                    priority=meta["priority"],
+                    upstream=Upstream.local(handler=obj),
+                )
+            )
+    return routes
 
 
 class GatewayConfig(BaseModel):

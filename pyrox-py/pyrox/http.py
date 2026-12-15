@@ -45,7 +45,8 @@ __all__ = [
     # 请求与响应
     "Request", "Headers", "Body", "Response", "JSONResponse", "RedirectResponse",
     # 路由
-    "get", "post", "put", "patch", "delete", "route", "collect_routes",
+    "get", "post", "put", "patch", "delete", "route",
+    "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
     # 过滤器与依赖
     "Filter", "depends", "state", "header", "auth_subject", "client_ip", "trace_id", "DependsMarker",
     # 链路追踪
@@ -178,38 +179,6 @@ def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0)
 def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
     """任意方法的组合。"""
     return _route(path, methods, filters or [], priority, None)
-
-
-def collect_routes(*modules_or_objs: object) -> list[Route]:
-    """从模块或类中收集所有被装饰的 handler，转为 Route 列表。
-
-    传入模块时扫描其顶层函数；传入对象时扫描其属性。顺序与源码中的定义顺序一致。
-    """
-    import inspect
-
-    from pyrox.gateway import Route, Upstream  # 延迟导入：避免 http 与 gateway 循环
-
-    routes: list[Route] = []
-    seen: set[int] = set()
-    for target in modules_or_objs:
-        members = inspect.getmembers(target) if inspect.ismodule(target) or inspect.isclass(target) else [(None, target)]
-        for _, obj in members:
-            if not callable(obj) or id(obj) in seen:
-                continue
-            meta = getattr(obj, ROUTE_ATTR, None)
-            if meta is None:
-                continue
-            seen.add(id(obj))
-            routes.append(
-                Route(
-                    path=meta["path"],
-                    methods=meta["methods"],
-                    filters=meta["filters"],
-                    priority=meta["priority"],
-                    upstream=Upstream.local(handler=obj),
-                )
-            )
-    return routes
 
 
 
