@@ -260,6 +260,11 @@ impl PyroxService {
             Ok(o) => o,
             Err(e) => return parameter_error_response(&e),
         };
+        // 流式响应：引擎尚未支持真正的流式响应体，先在协程里把迭代器读完（同步与异步迭代器都可以），
+        // 再按普通 Response 发送。对象没有 __pyrox_stream__ 时什么都不做。
+        if let Err(e) = drain_stream(&local.handler, &obj, &ctx_state).await {
+            return parameter_error_response(&e);
+        }
         // 约定：handler 返回 Response 对象时按其内容构造响应；返回字典时序列化为 JSON。
         let custom = Python::attach(|py| -> PyResult<Option<(i64, Vec<(String, String)>, Vec<u8>)>> {
             let bound = obj.bind(py);
@@ -341,6 +346,23 @@ fn parameter_error_response(err: &PyErr) -> Response<Body> {
     }
 }
 
+/// 流式响应（``pyrox.http.StreamingResponse``）：对象带有 ``__pyrox_stream__`` 协程方法时，
+/// 在与 handler 相同的任务上下文里等待它把迭代器读完；之后 ``to_http()`` 与普通 Response 一样。
+/// 真正的流式响应体（边产出边发送）留待后续实现。
+async fn drain_stream(callable: &pyrox_rt::PyCallable, obj: &Py<PyAny>, ctx_state: &Py<PyDict>) -> Result<(), PyErr> {
+    let coro = Python::attach(|py| -> PyResult<Option<Py<PyAny>>> {
+        let bound = obj.bind(py);
+        if !bound.hasattr("__pyrox_stream__")? {
+            return Ok(None);
+        }
+        Ok(Some(bound.call_method0("__pyrox_stream__")?.unbind()))
+    })?;
+    match coro {
+        Some(coro) => callable.await_with_context_dict(coro, Python::attach(|py| ctx_state.clone_ref(py))).await.map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 /// 以字典的形式提供请求数据，兼容已有的 handler 写法。
 /// 解析全部在 Rust 侧完成：查询串与表单体用 serde_urlencoded，JSON 用 serde_json。
 fn dict_ctx(py: Python<'_>, parts: &hyper::http::request::Parts, path: &str, query: &str, bytes: &[u8], path_params: &HashMap<String, String>, state: &Py<PyDict>) -> PyResult<Py<PyAny>> {
@@ -354,6 +376,12 @@ fn dict_ctx(py: Python<'_>, parts: &hyper::http::request::Parts, path: &str, que
         q.set_item(k, v)?;
     }
     ctx.set_item("query", q)?;
+    // 保留重复键的查询参数：``ctx["query_list"]["tags"]`` -> ["a", "b"]。
+    let ql = PyDict::new(py);
+    for (k, values) in crate::request::parse_query_list(query) {
+        ql.set_item(k, PyList::new(py, values)?)?;
+    }
+    ctx.set_item("query_list", ql)?;
     ctx.set_item("query_string", query)?;
     let pp = PyDict::new(py);
     for (k, v) in path_params {
@@ -601,6 +629,9 @@ async fn run_filter(
             if Python::attach(|py| obj.is_none(py)) {
                 None
             } else {
+                if let Err(e) = drain_stream(hook, &obj, ctx_state).await {
+                    return Some(parameter_error_response(&e));
+                }
                 Some(response_from_py(&obj))
             }
         }

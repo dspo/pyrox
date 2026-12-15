@@ -216,9 +216,17 @@ Rust 侧用同一个 `Py<PyDict>` 贯穿请求：它既是过滤器的 `ctx["sta
 
 handler 的参数获取有三种方式，按接口形态选择：签名绑定（GET / DELETE 等参数简单、或只关心少数参数的接口，首选）；`Request` 对象（同时关心头、体、查询、客户端地址的接口）；`ctx: dict`（以表单为主的接口，少见）。
 
+依赖（`Depends(fn)`）的签名与 handler 用同一套规则编译，因此可以嵌套——依赖声明自己的依赖，也使用参数标记。同一请求中相同的依赖函数只执行一次（`use_cache=False` 关闭），结果缓存在请求上下文中。生成器函数作为依赖时是 `yield` 依赖：`yield` 之前在请求开始时执行，之后的清理代码在 handler 返回后、响应发出前逆序执行，异常路径也执行。依赖中抛 `HTTPException` 直接结束请求。
+
 签名绑定用与 FastAPI 同名同形的参数标记声明来源与约束：`Annotated[int, Query(ge=1, le=100)]`、`Annotated[str | None, Header(alias="X-Token")]`、`Annotated[str, Body()]`、`Annotated[User, Depends(current_user)]`。参数标记（`pyrox._params.ParamMarker`）与依赖标记（`DependsMarker`）并列：依赖是完全自定义的提取函数，参数标记只改变查找位置与约束，值的类型仍来自注解。约束在加载期用 Pydantic 编译成 `TypeAdapter`，运行期只有一次 `validate_python`；违反约束抛 `ConstraintViolation`，`detail` 是 Pydantic 的错误描述。不写标记时基础类型先查路径参数再查查询参数，Pydantic 模型是请求体。
 
 装饰器的 `status_code` 是 handler 返回字典时的默认状态码，与 FastAPI 一致；返回 `Response` 对象时以对象为准。`response_model` 声明响应的类型：加载期用 `TypeAdapter` 编译成校验函数，handler 返回字典时先校验（过滤多余字段、补默认值、转换类型）再序列化；不符合声明时返回 500，因为这是服务端的 bug 而不是客户端的错误。返回 `Response` 对象时不介入。`Form()` 从 urlencoded 或 multipart 的文本字段取值，`File()` 从 multipart 的文件部分取值（`UploadFile`，由 Rust 实现，内存中持有内容），同一 handler 内共享一次解析；handler 声明 `res: Response` 参数时注入空对象，设置的头与状态码在返回字典时合并到响应。依赖或过滤器需要主动结束时抛 `HTTPException(401, {"error": "未登录"})`（旧名 `HTTPError` 保留为别名），框架转为对应状态码，响应体为 `{"error": ..., "detail": ...}`：`error` 是稳定的错误码，`detail` 是人类可读的信息。这与 FastAPI 的 `{"detail": ...}` 不同，保留 `error` 是为了让调用方按错误码分支。
+
+查询参数可以是多值的：注解为 `list[T]`（或 `tuple` / `set`，可带 `| None`）且来源是 `Query()` 时，从 `req.query_list` 取出全部同名值（`?tags=a&tags=b` -> `["a", "b"]`），整表交给标记上的 Pydantic 校验器转换元素类型，`min_length` 之类的约束作用于元素个数。`req.query`（以及 `ctx["query"]`）对同名参数仍只保留一个值；`req.query_list` 与 `ctx["query_list"]` 保留重复的键。注解为 `list[T]` 但**没有**写 `Query()` 标记的参数目前仍在加载期报 `unsupported annotation`，因为它需要在 `_compile_parameter` 的基础类型分支里识别序列类型，见 7.4 的待办。
+
+`Request` 还提供 `req.url`（`http://host/path?query`）与 `req.base_url`（`http://host/`）：host 取 `Host` 头，缺失时（HTTP/2）取 URI 的 authority，再缺失时为 `localhost`；引擎只处理明文连接，请求里没有 scheme 时按 `http`。路由可以用 `name` 命名，`app.url_for(name, **path_params)` 按名字反查路径（`{id}` 替换为 `str(params["id"])`，通配 `{*rest}` 替换为各段的 `/` 连接），对应 FastAPI 的 `url_path_for`；没有这个名字的路由或缺少路径参数时抛 `KeyError`。
+
+响应的快捷方式除了 `JSONResponse`、`RedirectResponse`，还有 `HTMLResponse`（`text/html; charset=utf-8`）、`PlainTextResponse`（`text/plain; charset=utf-8`）与 `StreamingResponse`。`StreamingResponse(content)` 接受同步或异步迭代器，逐块产出 `bytes` 或 `str`。**目前是简化版**：引擎没有流式响应体，调用 handler 返回的对象上带有 `__pyrox_stream__` 时，引擎在与 handler 相同的任务上下文与请求上下文里等待它把迭代器读完，再按普通 `Response` 一次性发送；因此内存占用等于全部内容之和，也不减少首字节延迟。真正的流式响应体（边产出边发送）需要 Rust 侧支持分块响应，见 7.4 的待办。类上的 `streaming` 标志位为 `True`，供调用方识别。
 
 `header_filter` 与 `body_filter` 阶段额外接收 `response`：前者可修改 `response.headers`，后者以字节块为单位处理 `response.body`。
 
@@ -600,7 +608,7 @@ async def user_orders(req):
     return {"user_id": req.path_params["user_id"], "order_id": req.path_params["order_id"]}
 ```
 
-handler 返回字典时，引擎把字典序列化为 200 的 JSON；返回 `pyrox.Response` 对象时，可以指定状态码、响应头与响应体。`JSONResponse`、`RedirectResponse` 是常用的快捷方式。
+handler 返回字典时，引擎把字典序列化为 200 的 JSON；返回 `pyrox.Response` 对象时，可以指定状态码、响应头与响应体。`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`RedirectResponse`、`StreamingResponse` 是常用的快捷方式。`req.url` 与 `req.base_url` 分别是完整 URL 与 `http://host/`。
 
 参数使用其他名称（如 `ctx`）时，引擎传入字典，其中的字段见 4.3 节的第三层。这种写法保留是为了兼容，新代码推荐使用 `Request` 对象。
 
@@ -661,6 +669,15 @@ async def update_quota(
 - **装饰器语法糖**：`@app.post("/path", ...)`，在加载期展开为匿名的 Route → Service → Upstream.local。
 - **请求头的修改**：`req.set_header(...)`，供中间件向下游传递信息。
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
+
+#### 对齐 FastAPI 的待办
+
+以下各项接口形态已经与 FastAPI 对齐或已确认需要，但实现尚未完成：
+
+- **真正的流式响应**：`StreamingResponse` 目前是"读完再发"的简化版（见 4.1 节）。真正的实现需要 Rust 侧支持分块响应体：handler 返回带 `__pyrox_stream__` 的对象时，不等待它读完，而是把迭代器包装成 `Stream<Item = Bytes>` 交给 `Body::from_stream`，在 Tokio 的任务上下文里逐块 `anext()`。需要处理客户端断开（丢弃迭代器、执行 `finally`）、背压与 `Content-Length` 缺失时的 `Transfer-Encoding: chunked`。过滤器 `body_filter` 阶段的逐块回调（上一条"流式响应钩子"）依赖同一机制。
+- **`app.include(router, prefix=..., dependencies=[...])`**：把依赖追加到每条路由上，引擎在调用 handler 之前先执行这些依赖（丢弃返回值，抛出异常则短路）。它需要改 `compile_handler` 的包装部分，让它读取 `Route` 上的依赖列表并在 steps 之前插入；依赖注入系统（嵌套依赖、`yield` 依赖）稳定之后再做。
+- **异常处理器**：`@app.exception_handler(Exc)` 注册的函数在 handler 或依赖抛出 `Exc` 时生成响应（例如把业务异常映射为 4xx）。它需要 Rust 侧在 `call_local_inner` 捕获异常后按类型查找处理器并调用，与参数错误的短路逻辑（`error_response`）共用一条路径；同样等依赖注入的短路逻辑稳定之后再做。
+- **无标记的 `list[T]` 查询参数**：`tags: list[str] = []`（不写 `Query()`）在 FastAPI 中可用，这里目前报 `unsupported annotation`。实现只需在 `_compile_parameter` 的基础类型分支里把序列类型当作查询参数处理（复用 `_sequence_origin`），与依赖注入系统的改动在同一函数内，待其合入后补充。
 
 ## 8. 可观测性
 

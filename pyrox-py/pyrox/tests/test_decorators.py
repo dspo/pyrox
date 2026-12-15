@@ -126,3 +126,116 @@ def test_response_model_optional_for_list():
 
     validate = app.routes[0].response_validator()
     assert validate([{"name": "a", "x": 1}, {"name": "b"}]) == [{"name": "a"}, {"name": "b"}]
+
+
+# ---------------------------------------------------------------------------
+# 路由名与 url_for
+# ---------------------------------------------------------------------------
+
+
+def test_route_name_field_and_decorator_name():
+    """Route 有 name 字段；装饰器的 name 参数写入 meta，collect_routes 读到它。"""
+    from pyrox.http import Route
+
+    assert Route(path="/x").name is None
+    assert Route(path="/x", name="x").name == "x"
+
+    @get("/api/users/{id}", name="user")
+    async def named_user(id: int): ...
+
+    meta = getattr(named_user, "__pyrox_route__")
+    assert meta["name"] == "user"
+    assert collect_routes(named_user)[0].name == "user"
+
+    @get("/api/anonymous")
+    async def anonymous(): ...
+
+    assert collect_routes(anonymous)[0].name is None
+
+
+def test_app_decorators_accept_name():
+    """app.get / post / route 的 name 参数写入 Route.name。"""
+    from pyrox.http import App
+
+    app = App()
+
+    @app.get("/users/{id}", name="user")
+    async def user(id: int): ...
+
+    @app.post("/users", name="create_user")
+    async def create(): ...
+
+    @app.route("/misc", ["GET", "POST"], name="misc")
+    async def misc(): ...
+
+    assert [r.name for r in app.routes] == ["user", "create_user", "misc"]
+
+
+def test_url_for_fills_path_params():
+    """app.url_for(name, **params)：{id} 替换为 str(params["id"])，多余参数忽略。"""
+    from pyrox.http import App
+
+    app = App()
+
+    @app.get("/users/{id}/orders/{order_id}", name="order")
+    async def order(id: int, order_id: int): ...
+
+    assert app.url_for("order", id=42, order_id="7") == "/users/42/orders/7"
+    assert app.url_for("order", id=1, order_id=2, unused="x") == "/users/1/orders/2"
+
+
+def test_url_for_wildcard_joins_segments():
+    """{*rest} 替换为各段的 / 连接：接受列表或字符串。"""
+    from pyrox.http import App
+
+    app = App()
+
+    @app.get("/files/{*rest}", name="files")
+    async def files(): ...
+
+    assert app.url_for("files", rest=["a", "b", "c"]) == "/files/a/b/c"
+    assert app.url_for("files", rest="a/b") == "/files/a/b"
+    assert app.url_for("files", rest=["x"]) == "/files/x"
+
+
+def test_url_for_unknown_name_and_missing_param_raise_key_error():
+    from pyrox.http import App
+
+    app = App()
+
+    @app.get("/users/{id}", name="user")
+    async def user(id: int): ...
+
+    with pytest.raises(KeyError, match="no route named"):
+        app.url_for("missing")
+    with pytest.raises(KeyError):
+        app.url_for("user")  # 缺少 id
+
+
+def test_url_for_sees_included_routes_with_prefix():
+    """include 合并进来的路由按合并后的路径（带 prefix）反查。"""
+    from pyrox.http import App, Router
+
+    router = Router()
+
+    @router.get("/me", name="me")
+    async def me(): ...
+
+    app = App()
+    app.include(router, prefix="/api")
+    assert app.url_for("me") == "/api/me"
+    # Router 自己也保留这条路由，只是没有 prefix。
+    assert router.url_for("me") == "/me"
+
+
+def test_url_for_matches_registered_axum_path():
+    """url_for 生成的路径与引擎注册的 Axum 路由模式一致：带前导斜杠，不含通配花括号。"""
+    from pyrox.http import App
+
+    app = App()
+
+    @app.get("/a/{x}/b/{y}", name="ab")
+    async def ab(x: str, y: str): ...
+
+    url = app.url_for("ab", x="1", y="2")
+    assert url.startswith("/") and "{" not in url and url == "/a/1/b/2"

@@ -286,14 +286,18 @@ pub struct Request {
     method: String,
     path: String,
     query_string: String,
-    /// 在 Rust 侧解析好的查询参数。
+    /// 在 Rust 侧解析好的查询参数；同名参数保留最后一个值。
     query: HashMap<String, String>,
+    /// 全部查询参数，按首次出现的键分组，保留重复的键与出现顺序。
+    query_list: Vec<(String, Vec<String>)>,
     host: Option<String>,
     client_ip: Option<String>,
     headers: HeaderMap,
     /// 由路由器提取的路径参数，例如 /users/{id} 中的 id。
     path_params: HashMap<String, String>,
     body: Py<Body>,
+    /// 请求的 scheme；明文 HTTP/1.1 的 URI 没有它，此时为 None（按 http 处理）。
+    scheme: Option<String>,
 }
 
 use hyper::http::HeaderMap;
@@ -309,7 +313,18 @@ impl Request {
     ) -> PyResult<Self> {
         let query_string = parts.uri.query().unwrap_or("").to_string();
         let query = parse_query(&query_string);
-        let host = parts.headers.get(hyper::http::header::HOST).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let query_list = parse_query_list(&query_string);
+        // Host 头缺失时（HTTP/2 或 HTTP/1.0 请求）退回到 URI 的 authority。
+        let host = parts
+            .headers
+            .get(hyper::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| parts.uri.authority().map(|a| a.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        // 明文 HTTP/1.1 的请求行是 origin-form，URI 没有 scheme；HTTP/2（h2c）的 :scheme 会进入 URI。
+        // 引擎目前只处理明文连接，缺失时按 http。
+        let scheme = parts.uri.scheme_str().map(str::to_string);
         let client_ip = parts
             .headers
             .get("x-forwarded-for")
@@ -323,12 +338,22 @@ impl Request {
             path: path.to_string(),
             query_string,
             query,
+            query_list,
             host,
             client_ip,
             headers: parts.headers.clone(),
             path_params,
             body,
+            scheme,
         })
+    }
+
+    /// ``scheme://host``，用于 ``url`` 与 ``base_url``。
+    ///
+    /// 引擎只处理明文连接，请求里没有 scheme 时按 ``http``。Host 头与 URI 的 authority 都缺失时
+    /// 得到 ``http://localhost``，与 Starlette 在没有 ``base_url`` 时的行为一致。
+    fn base_url_root(&self) -> String {
+        format!("{}://{}", self.scheme.as_deref().unwrap_or("http"), self.host.as_deref().unwrap_or("localhost"))
     }
 
     /// 用于判断 handler 的参数应传入 Request 还是字典。
@@ -355,7 +380,7 @@ impl Request {
         &self.query_string
     }
 
-    /// 在 Rust 侧解析好的查询参数。
+    /// 在 Rust 侧解析好的查询参数；同名参数保留最后一个值（与 Starlette 的 QueryParams 一致）。
     #[getter]
     pub fn query<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
@@ -363,6 +388,33 @@ impl Request {
             out.set_item(k, v)?;
         }
         Ok(out)
+    }
+
+    /// 全部查询参数，保留重复的键：``?tags=a&tags=b`` -> ``{"tags": ["a", "b"]}``。
+    /// 供 ``list[T]`` 类型的查询参数使用；没有出现的键不在字典中。
+    #[getter]
+    pub fn query_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (k, values) in &self.query_list {
+            out.set_item(k, PyList::new(py, values.iter().map(|v| PyString::new(py, v)))?)?;
+        }
+        Ok(out)
+    }
+
+    /// 完整的请求 URL：``http://host/path?query``。scheme 未知时按 ``http``。
+    #[getter]
+    pub fn url(&self) -> String {
+        if self.query_string.is_empty() {
+            format!("{}{}", self.base_url_root(), self.path)
+        } else {
+            format!("{}{}?{}", self.base_url_root(), self.path, self.query_string)
+        }
+    }
+
+    /// ``http://host/``：不含路径与查询串。scheme 未知时按 ``http``。
+    #[getter]
+    pub fn base_url(&self) -> String {
+        format!("{}/", self.base_url_root())
     }
 
     #[getter]
@@ -432,11 +484,31 @@ pub fn parse_cookies(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 在 Rust 侧解析查询字符串，同名参数取第一个值。
+/// 在 Rust 侧解析查询字符串，返回全部键值对（含重复键，按出现顺序）。解析失败时返回空。
+pub fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    serde_urlencoded::from_bytes::<Vec<(String, String)>>(query.as_bytes()).unwrap_or_default()
+}
+
+/// 在 Rust 侧解析查询字符串，同名参数保留最后一个值（与 Starlette 的 QueryParams 一致）。
 pub fn parse_query(query: &str) -> HashMap<String, String> {
-    serde_urlencoded::from_bytes::<Vec<(String, String)>>(query.as_bytes())
-        .map(|pairs| pairs.into_iter().collect())
-        .unwrap_or_default()
+    parse_query_pairs(query).into_iter().collect()
+}
+
+/// 按键分组全部查询参数：保留重复键与首次出现的顺序，``?tags=a&tags=b`` -> ``{"tags": ["a", "b"]}``。
+/// 供 ``list[T]`` 类型的查询参数使用。
+pub fn parse_query_list(query: &str) -> Vec<(String, Vec<String>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in parse_query_pairs(query) {
+        match grouped.entry(k) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(v),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                order.push(e.key().clone());
+                e.insert(vec![v]);
+            }
+        }
+    }
+    order.into_iter().map(|k| (k.clone(), grouped.remove(&k).unwrap_or_default())).collect()
 }
 
 /// 在 Rust 侧解析表单编码的字节。
@@ -462,5 +534,28 @@ mod cookie_tests {
         assert_eq!(parse_cookies("  s = \"x y\" "), vec![("s".into(), "x y".into())]);
         assert!(parse_cookies("novalue; =empty").is_empty());
         assert!(parse_cookies("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::{parse_query, parse_query_list};
+
+    #[test]
+    fn scalar_keeps_last_value_and_list_keeps_all_in_order() {
+        let q = "tags=a&page=1&tags=b";
+        let scalar = parse_query(q);
+        assert_eq!(scalar.get("tags").map(String::as_str), Some("b"));
+        assert_eq!(scalar.get("page").map(String::as_str), Some("1"));
+        assert_eq!(
+            parse_query_list(q),
+            vec![("tags".to_string(), vec!["a".to_string(), "b".to_string()]), ("page".to_string(), vec!["1".to_string()])]
+        );
+    }
+
+    #[test]
+    fn empty_and_bare_keys() {
+        assert!(parse_query_list("").is_empty());
+        assert_eq!(parse_query_list("flag"), vec![("flag".to_string(), vec![String::new()])]);
     }
 }

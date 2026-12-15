@@ -87,18 +87,32 @@ class FakeRequest:
         body=None,
         client_ip: str | None = "203.0.113.7",
         cookies: dict[str, str] | None = None,
+        query_list: dict[str, list[str]] | None = None,
+        host: str | None = "gateway.example",
     ):
         self.method = "POST"
         self.path = "/tenants/42/quota"
-        self.query_string = ""
-        self.host = "gateway.example"
+        self.host = host
         self.client_ip = client_ip
         self.content_type = "application/json"
         self.query = query or {}
+        # 与 Rust 侧一致：query_list 保留重复的键；没有显式给出时按 query 的单值推导。
+        self.query_list = query_list if query_list is not None else {k: [v] for k, v in self.query.items()}
+        self.query_string = "&".join(f"{k}={v}" for k, v in self.query.items())
         self.headers = FakeHeaders(headers)
         self.path_params = path_params or {}
         self.body = FakeBody(body) if not isinstance(body, FakeBody) else body
         self.cookies = cookies or {}
+
+    @property
+    def url(self) -> str:
+        # 与 Rust 侧同样的拼接规则，用于断言存根里声明的属性名。
+        base = f"http://{self.host}" if self.host else "http://localhost"
+        return f"{base}{self.path}" + (f"?{self.query_string}" if self.query_string else "")
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}/" if self.host else "http://localhost/"
 
 
 class QuotaBody(BaseModel):
@@ -1144,3 +1158,148 @@ def test_dependency_can_inject_request_and_context():
 
     result = run(compile_handler(_ctx_handler)(FakeRequest()))
     assert result == {"x": {"path": "/tenants/42/quota"}, "state": {"from_dep": True}}
+
+
+# ---------------------------------------------------------------------------
+# 多值查询参数：list[T]
+# ---------------------------------------------------------------------------
+
+from pyrox.http import Query as _QueryMarker  # noqa: E402
+
+Query = _QueryMarker  # noqa: E402 - 本节测试用短名
+
+async def _tags_handler(tags: Annotated[list[str], Query()] = []) -> dict:
+    return {"tags": tags}
+
+
+async def _ids_handler(ids: Annotated[list[int], Query()]) -> dict:
+    return {"ids": ids}
+
+
+async def _opt_handler(tags: Annotated[list[str] | None, Query()] = None) -> dict:
+    return {"tags": tags}
+
+
+async def _bounded_handler(tags: Annotated[list[str], Query(min_length=2)]) -> dict:
+    return {"tags": tags}
+
+
+async def _aliased_handler(tags: Annotated[list[str], Query(alias="t")]) -> dict:
+    return {"tags": tags}
+
+
+async def _default_marker_handler(tags: list[str] = Query()) -> dict:  # noqa: B008 - 与 FastAPI 同形的写法
+    return {"tags": tags}
+
+
+def test_list_query_param_collects_all_values():
+    """``?tags=a&tags=b`` -> ["a", "b"]：注解为 list[T] 且来源是 query 时从 req.query_list 取全部同名值。"""
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_tags_handler)
+    assert run(wrapped(FakeRequest(query_list={"tags": ["a", "b"]}))) == {"tags": ["a", "b"]}
+    assert run(wrapped(FakeRequest(query_list={"tags": ["only"]}))) == {"tags": ["only"]}
+
+
+def test_list_query_param_uses_default_when_absent():
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_tags_handler)
+    assert run(wrapped(FakeRequest(query_list={}))) == {"tags": []}
+
+
+def test_list_query_param_converts_element_types():
+    """list[int]：每个元素由标记上的 Pydantic 校验器转换，"1" -> 1。"""
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_ids_handler)
+    result = run(wrapped(FakeRequest(query_list={"ids": ["1", "2", "3"]})))
+    assert result == {"ids": [1, 2, 3]}
+    assert all(isinstance(i, int) for i in result["ids"])
+
+
+def test_list_query_param_invalid_element_raises_constraint_violation():
+    from pyrox._signature import ConstraintViolation, compile_handler
+
+    wrapped = compile_handler(_ids_handler)
+    with pytest.raises(ConstraintViolation):
+        run(wrapped(FakeRequest(query_list={"ids": ["1", "x"]})))
+    with pytest.raises(MissingParameter):
+        run(wrapped(FakeRequest(query_list={})))  # 没有默认值：缺失即报错
+
+
+def test_list_query_param_optional_is_none_when_absent():
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_opt_handler)
+    assert run(wrapped(FakeRequest(query_list={}))) == {"tags": None}
+    assert run(wrapped(FakeRequest(query_list={"tags": ["a"]}))) == {"tags": ["a"]}
+
+
+def test_list_query_param_min_length_counts_elements():
+    """Query(min_length=N) 对 list 是元素个数。"""
+    from pyrox._signature import ConstraintViolation, compile_handler
+
+    wrapped = compile_handler(_bounded_handler)
+    assert run(wrapped(FakeRequest(query_list={"tags": ["a", "b"]}))) == {"tags": ["a", "b"]}
+    with pytest.raises(ConstraintViolation):
+        run(wrapped(FakeRequest(query_list={"tags": ["a"]})))
+
+
+def test_list_query_param_respects_alias():
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_aliased_handler)
+    assert run(wrapped(FakeRequest(query_list={"t": ["x", "y"]}))) == {"tags": ["x", "y"]}
+
+
+def test_list_query_param_with_marker_as_default():
+    """``tags: list[str] = Query()``：标记作为默认值时同样按多值取，且参数为必填。"""
+    from pyrox._signature import MissingParameter, compile_handler
+
+    wrapped = compile_handler(_default_marker_handler)
+    assert run(wrapped(FakeRequest(query_list={"tags": ["a", "b"]}))) == {"tags": ["a", "b"]}
+    with pytest.raises(MissingParameter):
+        run(wrapped(FakeRequest(query_list={})))
+    assert "tags" in [n for n, _ in wrapped.__pyrox_steps__]
+
+
+def test_scalar_query_param_ignores_repeated_values():
+    """标量参数仍从 req.query 取单值，不受 query_list 影响。"""
+
+    async def handler(tag: Annotated[str, Query()] = "x"):
+        return tag
+
+    wrapped = compile_handler(handler)
+    req = FakeRequest(query={"tag": "first"}, query_list={"tag": ["first", "second"]})
+    assert run(wrapped(req)) == "first"
+
+
+# ---------------------------------------------------------------------------
+# Request.url / base_url（存根声明的属性；运行期由 Rust 引擎提供）
+# ---------------------------------------------------------------------------
+
+
+def test_request_stub_declares_url_and_base_url():
+    """Request 存根声明 url / base_url / query_list，供 IDE 与类型检查器识别。
+
+    属性声明在 ``if TYPE_CHECKING:`` 块内，运行期不存在；这里检查源码，保证引擎提供的属性与存根一致。
+    """
+    source = inspect.getsource(Request)
+    for attr in ("url: str", "base_url: str", "query_list: dict[str, list[str]]"):
+        assert attr in source, attr
+    assert not hasattr(Request, "url")  # 运行期实例由 Rust 引擎提供
+
+
+def test_handler_can_read_url_and_base_url_from_request():
+    """handler 通过 Request 对象读 url 与 base_url；值由引擎提供，这里用 FakeRequest 模拟。"""
+
+    async def handler(req: Request):
+        return {"url": req.url, "base_url": req.base_url}
+
+    wrapped = compile_handler(handler)
+    req = FakeRequest(query={"a": "1"}, query_list={"a": ["1"]})
+    assert run(wrapped(req)) == {"url": "http://gateway.example/tenants/42/quota?a=1", "base_url": "http://gateway.example/"}
+    # 没有 Host 头时与 Starlette 一致：退回 localhost。
+    assert run(wrapped(FakeRequest(host=None)))["url"] == "http://localhost/tenants/42/quota"
+    assert run(wrapped(FakeRequest(host=None)))["base_url"] == "http://localhost/"

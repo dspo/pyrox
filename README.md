@@ -59,7 +59,7 @@ myapp/
 | 组 | 符号 |
 |---|---|
 | 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig` |
-| 请求与响应 | `Request`、`Response`、`JSONResponse`、`RedirectResponse`、`HTTPException` |
+| 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`StreamingResponse`、`RedirectResponse`、`HTTPException` |
 | 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Form`、`File`、`UploadFile`、`Depends` |
 | 过滤器与追踪 | `Filter`、`state`、`span`、`current_trace_id` |
 
@@ -70,8 +70,6 @@ myapp/
 两种等价的写法，可以混用。
 
 路由挂在 `app` 上，参数按签名绑定：路径参数、查询参数按名字和类型自动转换，类型不符返回 400。请求体用 Pydantic 模型声明，校验失败返回 422。
-
-参数按签名绑定：路径参数、查询参数按名字和类型自动转换，类型不符返回 400。请求体用 Pydantic 模型声明，校验失败返回 422。
 
 ```python
 from pydantic import BaseModel
@@ -85,7 +83,79 @@ async def create_user(body: CreateUser) -> dict:
     return {"created": body.name}
 ```
 
-需要读请求头、请求体或客户端地址时，用 `Request` 对象。
+需要读请求头、请求体或客户端地址时，用 `Request` 对象。`req.url` 是完整 URL（`http://host/path?query`），`req.base_url` 是 `http://host/`；`req.query` 对同名参数只保留一个，需要全部值时用 `req.query_list`（`dict[str, list[str]]`）。
+
+查询参数可以声明为列表：`?tags=a&tags=b` 绑定为 `["a", "b"]`，元素类型由注解转换，`Query(min_length=...)` 等约束作用于元素个数：
+
+```python
+from typing import Annotated
+from pyrox.http import Query, get
+
+@get("/api/items")
+async def items(tags: Annotated[list[str], Query()] = [], ids: Annotated[list[int], Query()] = []):
+    return {"tags": tags, "ids": ids}
+```
+
+响应除了返回字典（序列化为 JSON）之外，还可以返回 `Response` 对象或它的快捷方式：`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`RedirectResponse`。`StreamingResponse(content)` 接受同步或异步迭代器，逐块产出 `bytes` 或 `str`；目前引擎先把迭代器读完再一次性发送（简化版），真正的流式响应体见 RFC 待办。
+
+```python
+from pyrox.http import get, HTMLResponse, StreamingResponse
+
+@get("/page")
+async def page():
+    return HTMLResponse("<h1>hello</h1>")
+
+@get("/events")
+async def events():
+    async def gen():
+        yield b"data: 1\n\n"
+        yield b"data: 2\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream")
+```
+
+路由可以命名，再用 `app.url_for` 按名字反查路径（对应 FastAPI 的 `url_path_for`）：
+
+```python
+@app.get("/users/{id}", name="user")
+async def user(id: int): ...
+
+app.url_for("user", id=42)   # "/users/42"
+```
+
+## 依赖注入
+
+依赖是一个普通函数，签名与 handler 用同一套规则：可以用参数标记（`Header()`、`Query()`），也可以依赖其他依赖，因此可以嵌套。
+
+```python
+from collections.abc import AsyncIterator
+from typing import Annotated
+from pyrox.http import App, Depends, Header, HTTPException
+
+app = App()
+
+async def get_token(token: Annotated[str | None, Header(alias="X-Token")] = None) -> str | None:
+    return token
+
+async def get_user(token: Annotated[str | None, Depends(get_token)]) -> dict:
+    if not token:
+        raise HTTPException(401, {"error": "未登录"})
+    return {"token": token}
+
+async def get_db() -> AsyncIterator[dict]:
+    db = connect()          # 请求开始时执行
+    try:
+        yield db
+    finally:
+        db.close()          # handler 返回后、响应发出前执行
+
+@app.get("/me")
+async def me(user: Annotated[dict, Depends(get_user)], db: Annotated[dict, Depends(get_db)]) -> dict:
+    return {"user": user}
+```
+
+- **缓存**：同一请求中相同的依赖函数只执行一次，结果共享给所有引用它的参数。`Depends(fn, use_cache=False)` 关闭。
+- **`yield` 依赖**：生成器函数，`yield` 之前是获取资源，之后是清理；handler 抛异常时也会清理。
+- **短路**：依赖中抛 `HTTPException` 直接结束请求，handler 不会执行。
 
 ## 过滤器
 

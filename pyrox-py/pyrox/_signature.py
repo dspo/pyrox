@@ -61,11 +61,14 @@ class Request:
     if TYPE_CHECKING:
         method: str                      # 请求方法，例如 "GET"
         path: str                        # 匹配到的请求路径
+        url: str                         # 完整的请求 URL：http://host/path?query
+        base_url: str                    # http://host/，不含路径与查询串
         query_string: str                # 原始查询字符串
         host: str | None                 # Host 头
         client_ip: str | None            # 客户端 IP
         content_type: str | None         # Content-Type 头
-        query: dict[str, str]            # 已解析的查询参数
+        query: dict[str, str]            # 已解析的查询参数；同名参数只保留一个
+        query_list: dict[str, list[str]] # 全部查询参数，保留重复的键：?tags=a&tags=b -> {"tags": ["a", "b"]}
         headers: Headers                 # get(name, default=None)，名称大小写不敏感；支持 "Name" in headers
         path_params: dict[str, str]      # 路由模式中的路径参数，例如 {"tenant_id": "42"}
         cookies: dict[str, str]           # 解析后的 Cookie
@@ -282,12 +285,31 @@ async def _run_cleanup(context: dict[str, Any]) -> None:
             logging.getLogger("pyrox").exception("dependency cleanup failed")
 
 
+def _sequence_origin(target: Any) -> Any:
+    """注解是 ``list[T]`` / ``tuple[...]`` / ``set[T]`` / ``frozenset[T]``（可带 ``| None``）时返回容器类型，否则 None。
+
+    多值查询参数（``?tags=a&tags=b``）用它判断：这类注解要从 ``req.query_list`` 取出全部同名值。
+    """
+    if target is None:
+        return None
+    origin = typing.get_origin(target)
+    if origin is typing.Union:
+        args = [a for a in typing.get_args(target) if a is not type(None)]
+        return _sequence_origin(args[0]) if len(args) == 1 else None
+    return origin if origin in (list, tuple, set, frozenset) else None
+
+
 def _step_param(name: str, target: Any, has_default: bool, default: Any, marker: ParamMarker | None = None) -> Extractor:
     """按参数标记的来源取值：query / path / header / cookie / body。没有标记时合并 path 与 query。"""
     source = marker.source if marker else "path_query"
     key = marker.alias if marker and marker.alias else name
+    # 多值查询参数：注解为 list[T] 等序列且来源是 query 时，取出全部同名值（``?tags=a&tags=b`` -> ["a", "b"]），
+    # 整表交给标记上的 Pydantic 校验器转换元素类型并应用约束（``min_length`` 等作用于元素个数）。
+    multi = source == "query" and _sequence_origin(target) is not None
 
     def lookup(req: Any, context: dict[str, Any]) -> Any:
+        if multi:
+            return req.query_list.get(key)
         if source == "query":
             return req.query.get(key)
         if source == "path":

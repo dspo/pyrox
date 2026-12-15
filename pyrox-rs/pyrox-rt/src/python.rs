@@ -169,14 +169,21 @@ impl PyCallable {
     /// 以一个现成的字典作为请求上下文调用：`context` 直接成为 REQUEST_CONTEXT 的值，
     /// 可以携带任意 Python 对象（过滤器写入的状态、依赖提取的结果），而不只是字符串。
     pub async fn call_with_context_dict(&self, args: PyObject, context: Py<PyDict>) -> Result<Py<PyAny>, PyErr> {
-        let func = Python::attach(|py| self.func.clone_ref(py));
+        let coro = Python::attach(|py| -> PyResult<Py<PyAny>> {
+            let tuple: Bound<PyTuple> = args.bind(py).cast::<PyList>()?.to_tuple();
+            Ok(self.func.bind(py).call(tuple, None)?.unbind())
+        })?;
+        self.await_with_context_dict(coro, context).await
+    }
+
+    /// 等待一个已经创建的协程对象，使用与 handler 相同的任务上下文与请求上下文字典。
+    /// 用于 handler 返回之后引擎还需要再执行一段 Python 协程的场景，例如消费流式响应的迭代器。
+    pub async fn await_with_context_dict(&self, coro: Py<PyAny>, context: Py<PyDict>) -> Result<Py<PyAny>, PyErr> {
         let locals = self.locals.clone();
         let fut = tokio::scope((*locals).clone(), async move {
             Python::attach(|py| -> PyResult<_> {
-                let tuple: Bound<PyTuple> = args.bind(py).cast::<PyList>()?.to_tuple();
-                let coro = func.bind(py).call(tuple, None)?;
                 let per_call = locals_with_dict(py, &locals, context.bind(py))?;
-                Ok(pyo3_async_runtimes::into_future_with_locals(&per_call, coro)?)
+                Ok(pyo3_async_runtimes::into_future_with_locals(&per_call, coro.into_bound(py))?)
             })
         })
         .await;

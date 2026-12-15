@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     # 请求与响应
-    "Request", "Headers", "Response", "JSONResponse", "RedirectResponse",
+    "Request", "Headers", "Response", "JSONResponse", "RedirectResponse", "HTMLResponse", "PlainTextResponse", "StreamingResponse",
     # 路由
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
@@ -129,6 +129,77 @@ def JSONResponse(data: Any, status_code: int = 200, headers: Mapping[str, str] |
 def RedirectResponse(location: str, status_code: int = 302) -> Response:
     """返回重定向响应的快捷方式。"""
     return Response(status_code=status_code, headers={"Location": location}, body="")
+
+
+def HTMLResponse(html: str, status_code: int = 200, headers: Mapping[str, str] | None = None) -> Response:
+    """返回 HTML 响应的快捷方式，``Content-Type: text/html; charset=utf-8``。"""
+    return Response(status_code=status_code, headers=dict(headers or {}), body=html, media_type="text/html; charset=utf-8")
+
+
+def PlainTextResponse(text: str, status_code: int = 200, headers: Mapping[str, str] | None = None) -> Response:
+    """返回纯文本响应的快捷方式，``Content-Type: text/plain; charset=utf-8``。"""
+    return Response(status_code=status_code, headers=dict(headers or {}), body=text, media_type="text/plain; charset=utf-8")
+
+
+def _chunk_bytes(chunk: Any) -> bytes:
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8")
+    if isinstance(chunk, (bytearray, memoryview)):
+        return bytes(chunk)
+    raise TypeError(f"StreamingResponse 的迭代器必须产出 bytes 或 str，得到 {type(chunk).__name__}")
+
+
+class StreamingResponse(Response):
+    """流式响应：``content`` 是同步或异步迭代器，逐块产出 ``bytes`` 或 ``str``。
+
+    .. note::
+        **简化版**：引擎目前没有流式响应体，拿到本对象时先把迭代器**全部读完**再一次性发送，
+        内存占用等于全部内容之和，不减少首字节延迟。引擎在调用 ``to_http()`` 之前会等待
+        ``__pyrox_stream__``（它在协程里消费迭代器，同步与异步迭代器都可以）；真正的流式
+        （边产出边发送，适用于 ``text/event-stream``）是后续工作，见 RFC 待办。
+        ``media_type`` 缺省时不设置 ``Content-Type``，与 FastAPI 一致。
+
+        类名含 ``Response``，引擎按与 ``Response`` 相同的方式识别它。
+    """
+
+    # 标志位：便于引擎或其他调用方识别这是流式响应（引擎实际按 __pyrox_stream__ 方法识别）。
+    streaming: Literal[True] = True
+    # 原始迭代器，不参与序列化。
+    _iterator: Any = PrivateAttr(default=None)
+
+    def __init__(self, content: Any, status_code: int = 200, headers: Mapping[str, str] | None = None, media_type: str | None = None) -> None:
+        super().__init__(status_code=status_code, headers=dict(headers or {}), media_type=media_type)
+        self._iterator = content
+
+    @property
+    def content(self) -> Any:
+        """构造时传入的迭代器。"""
+        return self._iterator
+
+    async def __pyrox_stream__(self) -> None:
+        """引擎调用：在协程里把迭代器读完，结果写入 ``body``。"""
+        chunks: list[bytes] = []
+        if hasattr(self._iterator, "__anext__"):
+            async for chunk in self._iterator:
+                chunks.append(_chunk_bytes(chunk))
+        else:
+            for chunk in self._iterator:
+                chunks.append(_chunk_bytes(chunk))
+        self.body = b"".join(chunks)
+
+    def to_http(self) -> tuple[int, dict[str, str], bytes]:
+        """转换为引擎可读取的 ``(status_code, headers, body_bytes)``。
+
+        迭代器尚未被引擎消费时，同步迭代器在这里直接读完；异步迭代器必须在协程里消费，
+        由引擎通过 ``__pyrox_stream__`` 完成，直接调用本方法会抛出 ``RuntimeError``。
+        """
+        if self.body is None:
+            if hasattr(self._iterator, "__anext__"):
+                raise RuntimeError("StreamingResponse 的异步迭代器必须在协程中消费：请把它作为 handler 的返回值交给引擎")
+            self.body = b"".join(_chunk_bytes(chunk) for chunk in self._iterator)
+        return Response.to_http(self)
 
 
 
@@ -291,6 +362,8 @@ class Route(BaseModel):
     path: str | None = None
     methods: list[str] = []  # 形如 ["GET", "POST"]，为空表示全部允许
     priority: int = 0
+    # 路由名，供 App.url_for 反查；与 FastAPI 的 name 一致。缺省为 None。
+    name: str | None = None
 
     service: Service | None = None
     upstream: Upstream | None = None
@@ -369,6 +442,27 @@ class Route(BaseModel):
 
 ROUTE_ATTR = "__pyrox_route__"
 
+# 路径模式中的参数：``{id}`` 或 Axum 的通配 ``{*rest}``。
+_PATH_PARAM_RE = re.compile(r"\{(\*?)([^{}]+)\}")
+
+
+def _fill_path(path: str, params: Mapping[str, Any]) -> str:
+    """把路径模式中的 ``{id}`` 替换为 ``str(params["id"])``，``{*rest}`` 替换为各段的 ``/`` 连接。
+
+    缺少参数时抛 ``KeyError``；多余的参数忽略（与 ``str.format`` 一致）。
+    """
+    def replace(match: re.Match[str]) -> str:
+        wildcard, name = match.group(1), match.group(2)
+        if name not in params:
+            raise KeyError(name)
+        value = params[name]
+        if wildcard:
+            parts = value if isinstance(value, (list, tuple)) else [value]
+            return "/".join(str(part).strip("/") for part in parts)
+        return str(value)
+
+    return _PATH_PARAM_RE.sub(replace, path)
+
 
 def _route(path: str, methods: list[str], filters: list[Filter], priority: int, name: str | None, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
     def decorate(fn: F) -> F:
@@ -380,30 +474,30 @@ def _route(path: str, methods: list[str], filters: list[Filter], priority: int, 
     return decorate
 
 
-def get(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
+def get(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
     """GET（含 HEAD）路由。"""
-    return _route(path, ["GET"], filters or [], priority, None, status_code, response_model)
+    return _route(path, ["GET"], filters or [], priority, name, status_code, response_model)
 
 
-def post(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
-    return _route(path, ["POST"], filters or [], priority, None, status_code, response_model)
+def post(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
+    return _route(path, ["POST"], filters or [], priority, name, status_code, response_model)
 
 
-def put(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
-    return _route(path, ["PUT"], filters or [], priority, None, status_code, response_model)
+def put(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
+    return _route(path, ["PUT"], filters or [], priority, name, status_code, response_model)
 
 
-def patch(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
-    return _route(path, ["PATCH"], filters or [], priority, None, status_code, response_model)
+def patch(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
+    return _route(path, ["PATCH"], filters or [], priority, name, status_code, response_model)
 
 
-def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
-    return _route(path, ["DELETE"], filters or [], priority, None, status_code, response_model)
+def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
+    return _route(path, ["DELETE"], filters or [], priority, name, status_code, response_model)
 
 
-def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
+def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
     """任意方法的组合。"""
-    return _route(path, methods, filters or [], priority, None, status_code, response_model)
+    return _route(path, methods, filters or [], priority, name, status_code, response_model)
 
 
 
@@ -796,7 +890,6 @@ class GatewayConfig(BaseModel):
 
     routes: list[Route] = []
     filters: list[Filter] = []  # 全局过滤器，对所有路由生效
-    filters: list[Filter] = []  # 全局过滤器，对所有路由生效
 
 def collect_routes(*modules_or_objs: object) -> list[Route]:
     """从模块或对象中收集所有用 ``@get`` 等装饰器声明的 handler，转为 Route 列表。
@@ -823,6 +916,7 @@ def collect_routes(*modules_or_objs: object) -> list[Route]:
                     methods=meta["methods"],
                     filters=meta["filters"],
                     priority=meta["priority"],
+                    name=meta.get("name"),
                     status_code=meta.get("status_code", 200),
                     response_model=meta.get("response_model"),
                     upstream=Upstream.local(handler=obj),
@@ -863,46 +957,59 @@ class App:
                 r = r.model_copy(update={"paths": [prefix + p for p in r.paths]})
             self._routes.append(r)
 
-    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int, status_code: int = 200, response_model: Any = None) -> None:
+    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int, status_code: int = 200, response_model: Any = None, name: str | None = None) -> None:
         self._routes.append(
-            Route(path=path, methods=methods, filters=[*self.filters, *(filters or [])], priority=priority, status_code=status_code, response_model=response_model, upstream=Upstream.local(handler=fn))
+            Route(path=path, methods=methods, filters=[*self.filters, *(filters or [])], priority=priority, status_code=status_code, response_model=response_model, name=name, upstream=Upstream.local(handler=fn))
         )
 
-    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None):
+    def url_for(self, name: str, **path_params: Any) -> str:
+        """按路由名反查路径：``app.url_for("user", id=42)`` -> ``"/users/42"``。
+
+        对应 FastAPI 的 ``url_path_for``（返回路径，不含 scheme 与 host；需要完整 URL 时拼上
+        ``req.base_url``）。``{id}`` 替换为 ``str(path_params["id"])``，通配 ``{*rest}`` 替换为
+        各段的 ``/`` 连接（接受列表或字符串）。没有这个名字的路由、或缺少某个路径参数时抛 ``KeyError``。
+        包含通过 ``include`` 合并进来的路由，查找的是合并后的路径（带 prefix）。
+        """
+        route = next((r for r in self._routes if r.name == name), None)
+        if route is None:
+            raise KeyError(f"no route named {name!r}")
+        return _fill_path(route.paths[0], path_params)
+
+    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
         """注册 GET（含 HEAD）路由。"""
         def deco(fn):
-            self._add(fn, path, ["GET"], filters, priority, status_code, response_model)
+            self._add(fn, path, ["GET"], filters, priority, status_code, response_model, name)
             return fn
         return deco
 
-    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None):
+    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
         def deco(fn):
-            self._add(fn, path, ["POST"], filters, priority, status_code, response_model)
+            self._add(fn, path, ["POST"], filters, priority, status_code, response_model, name)
             return fn
         return deco
 
-    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None):
+    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
         def deco(fn):
-            self._add(fn, path, ["PUT"], filters, priority, status_code, response_model)
+            self._add(fn, path, ["PUT"], filters, priority, status_code, response_model, name)
             return fn
         return deco
 
-    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None):
+    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
         def deco(fn):
-            self._add(fn, path, ["PATCH"], filters, priority, status_code, response_model)
+            self._add(fn, path, ["PATCH"], filters, priority, status_code, response_model, name)
             return fn
         return deco
 
-    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None):
+    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
         def deco(fn):
-            self._add(fn, path, ["DELETE"], filters, priority, status_code, response_model)
+            self._add(fn, path, ["DELETE"], filters, priority, status_code, response_model, name)
             return fn
         return deco
 
-    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None):
+    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
         """注册任意方法组合的路由。"""
         def deco(fn):
-            self._add(fn, path, methods, filters, priority, status_code, response_model)
+            self._add(fn, path, methods, filters, priority, status_code, response_model, name)
             return fn
         return deco
 
