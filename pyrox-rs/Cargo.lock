@@ -920,6 +920,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "axum",
+ "base64",
  "bytes",
  "futures-util",
  "http",
@@ -1343,6 +1344,7 @@ dependencies = [
  "futures-core",
  "http",
  "http-body",
+ "mime",
  "pin-project-lite",
  "tokio",
  "tokio-util",

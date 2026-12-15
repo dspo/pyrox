@@ -70,6 +70,12 @@ impl ConfigSource {
                 if let Ok(cors) = app.getattr("cors") {
                     kwargs.set_item("cors", cors)?;
                 }
+                if let Ok(https_redirect) = app.getattr("https_redirect") {
+                    kwargs.set_item("https_redirect", https_redirect)?;
+                }
+                if let Ok(trusted_hosts) = app.getattr("trusted_hosts") {
+                    kwargs.set_item("trusted_hosts", trusted_hosts)?;
+                }
                 gateway.getattr("GatewayConfig")?.call((), Some(&kwargs))?
             }
         };
@@ -93,7 +99,45 @@ pub fn read_config(py: Python<'_>, cfg: &Bound<'_, PyAny>, config_dir: &Path) ->
     let global_filters = read_filters(py, &cfg.getattr("filters")?)?;
     let compress = read_compression(py, cfg)?;
     let cors = read_cors(py, cfg)?;
-    Ok(Topology::new(out).with_global_filters(global_filters).with_compression(compress).with_cors(cors))
+    let https_redirect = read_https_redirect(cfg)?;
+    let trusted_hosts = read_trusted_hosts(cfg)?;
+    Ok(Topology::new(out)
+        .with_global_filters(global_filters)
+        .with_compression(compress)
+        .with_cors(cors)
+        .with_https_redirect(https_redirect)
+        .with_trusted_hosts(trusted_hosts))
+}
+
+/// 读取 ``GatewayConfig.https_redirect``：``HTTPSRedirectLayer()`` 或 ``True`` 为开启；None / False 关闭。
+fn read_https_redirect(cfg: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let value = match cfg.getattr("https_redirect") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    if value.is_none() {
+        return Ok(false);
+    }
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return value.extract::<bool>();
+    }
+    Ok(true)
+}
+
+/// 读取 ``GatewayConfig.trusted_hosts``（``TrustedHostLayer(allowed_hosts=[...])``）；None 时不开。
+fn read_trusted_hosts(cfg: &Bound<'_, PyAny>) -> PyResult<Option<crate::topology::TrustedHosts>> {
+    let value = match cfg.getattr("trusted_hosts") {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let mut allowed_hosts = Vec::new();
+    for item in value.getattr("allowed_hosts")?.try_iter()? {
+        allowed_hosts.push(item?.extract::<String>()?);
+    }
+    Ok(Some(crate::topology::TrustedHosts { allowed_hosts }))
 }
 
 /// 读取 ``GatewayConfig.compress``：``CompressionLayer(minimum_size=500, compresslevel=9)`` 或 ``True``。

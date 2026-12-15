@@ -26,10 +26,13 @@ pyrox-rt = { path = "../pyrox-rt" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time", "macros", "sync", "fs"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 # 响应压缩：按 Accept-Encoding 协商，只开 gzip；minimum_size 对应 SizeAbove 谓词。
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "cors"] }
+# validate-request：TrustedHostLayer 复用 tower-http 的 ValidateRequestHeaderLayer。
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "cors", "validate-request"] }
 hyper = { version = "1", features = ["client"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http = "1"
+# Request.auth 解析 Authorization: Basic 头。
+base64 = "0.22"
 serde_json = "1"
 serde_urlencoded = "0.7"
 http-body-util = "0.1"

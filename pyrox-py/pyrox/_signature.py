@@ -37,7 +37,7 @@ __all__ = [
     "MissingParameter",
     "SignatureError",
     "HTTPException", "HTTPError",
-    "WebSocketDisconnect",
+    "WebSocketDisconnect", "WebSocketException",
 ]
 
 # ---------------------------------------------------------------------------
@@ -164,6 +164,15 @@ class Request:
         """
         return False
 
+    @property
+    def auth(self) -> tuple[str, str] | None:  # noqa: D102 - 存根，运行期由引擎提供
+        """``Authorization: Basic`` 解析出的 ``(username, password)`` 元组；没有或不是 Basic 时为 None。
+
+        与 Starlette 的 ``Request.auth``（``HTTPBasicCredentials``）一致：只解析 HTTP Basic，
+        不处理 Bearer（业务身份用 ``auth_subject()``）。引擎在 Rust 侧解析。
+        """
+        return None
+
 
 
 
@@ -254,6 +263,26 @@ class WebSocketDisconnect(Exception):
         self.code = code
         self.reason = reason
         super().__init__(f"WebSocket disconnected (code={code})")
+
+
+class WebSocketException(Exception):
+    """WebSocket handler 主动关闭连接：``raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)``。
+
+    与 FastAPI 同名同形：``code`` 是关闭码（见 :mod:`pyrox.status` 的 ``WS_*`` 常量），
+    ``reason`` 是可选的关闭原因。
+
+    pyrox 的握手在 handler 运行前已由引擎完成（``await socket.accept()`` 只是兼容用的 no-op），
+    因此无法在 accept 前拒绝握手：在 ``accept()`` 之前抛出时连接以 ``1002``（协议错误）关闭；
+    ``accept()`` 之后抛出时以给定的 ``code`` / ``reason`` 发送 Close 帧。
+    """
+
+    def __init__(self, code: int, reason: str | None = None) -> None:
+        self.code = int(code)
+        self.reason = reason
+        message = f"WebSocket exception (code={self.code})"
+        if reason:
+            message += f": {reason}"
+        super().__init__(message)
 
 
 

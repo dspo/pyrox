@@ -684,10 +684,10 @@ async def update_quota(
 
 以下能力属于 RFC 规划的一部分，对应的阶段尚未实现，此处列出以便对齐接口：
 
-- **Python 中间件**：用 Python 编写业务级中间件，接收 `Request` 对象与 `call_next`，在调用下游前后执行逻辑，支持热更新。它与 Rust 过滤器是两种不同的机制：Rust 过滤器是编译期确定的 Tower Layer，在请求进入 Python 之前拦截；Python 中间件运行在嵌入式 CPython 中，处理租户配额、审计这类业务逻辑。两者在 `Service` 中分层编排，Rust 过滤器在前，Python 中间件在后。
-- **请求头的修改**：`req.set_header(...)`，供中间件向下游传递信息。
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
 - **SDK 的 Python 包生成到项目级 `python/` 目录**：`#[pyrox::sdk]` 目前把 `python/<module>/` 生成到 `crates/<sdk>/` 下，与 Rust 源码混在一起，且生成物容易被提交进 git（xmj-mt 曾提交了 `.pyi` 与本机构建的 `.so`）。应改为生成到 workspace 根的 `python/<module>/`——与 `app/`（业务代码）、`crates/`（Rust）并列，职责清晰，整个目录加入 `.gitignore`。宏通过 `[package.metadata.pyrox] python-source` 读取（默认向上找 workspace 根的 `python/`），maturin 的 `python-source` 指向同一路径；`import <module>` 来自 `site-packages`（`cargo pyrox develop` 安装），与生成位置无关。涉及宏、`pyrox develop`、`pyrox init` 模板、xmj-mt 的目录与 CI。
+
+Python 中间件（`@app.middleware("http")` 与 `call_next`）不另设：`Filter` 的 `rewrite` / `access`（请求前，可短路）与 `header_filter` / `body_filter` / `log`（响应后修改与记录）已覆盖 `call_next` 前后的全部场景，按阶段命名也比 `call_next` 更清晰。转发到远程上游的请求头修改由过滤器 `rewrite` 阶段的 `ctx["set_headers"]` / `ctx["del_headers"]` 完成。
 
 #### 对齐 FastAPI 的待办
 
@@ -698,6 +698,7 @@ async def update_quota(
 
 - 路由级 `dependencies`、`@app.exception_handler`、无标记的 `list[T]` 查询参数、`CorsLayer`、装饰器语法糖、`BackgroundTasks`。
 - 第三批小项：多值请求头（`Headers.get_list` / `multi_items`、`Header()` 的 `list[str]`、下划线转连字符）、`Response.set_cookie` / `delete_cookie`（引擎接受 `list[tuple]` 形式的响应头）、`JSONResponse(media_type=...)`、`app.mount` + `StaticFiles`。
+- 第六批：`WebSocketException` 与 `pyrox.status` 的 `WS_*` 关闭码、`Request.auth`（HTTP Basic）、`Router(dependencies=)` / `App(dependencies=)` 与 `include` 叠加、`HTTPSRedirectLayer`、`TrustedHostLayer`、过滤器 `ctx["set_headers"]` / `ctx["del_headers"]` 修改转发到远程上游的请求头。`Filter` 已覆盖 `@app.middleware("http")` 的能力，不另设 `call_next` 风格的中间件。
 
 
 ## 8. 可观测性

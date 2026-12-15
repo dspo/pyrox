@@ -47,6 +47,21 @@ from pyrox.http import (  # noqa: E402
 )
 from pyrox.testing import Client  # noqa: E402
 
+_MISSING = object()
+
+
+@pytest.fixture(autouse=True)
+def _restore_pyrox_host():
+    """``Client`` 构造会向 ``sys.modules`` 注入宿主模块 ``pyrox_host``；测试结束后恢复，
+    避免污染依赖“没有宿主模块”的其它单测（如 ``test_signature.py`` 里的部分用例）。"""
+    previous = sys.modules.get("pyrox_host", _MISSING)
+    yield
+    if previous is _MISSING:
+        sys.modules.pop("pyrox_host", None)
+    else:
+        sys.modules["pyrox_host"] = previous  # type: ignore[assignment]
+
+
 EVENTS: list[str] = []
 
 

@@ -27,10 +27,29 @@ HTTP_502_BAD_GATEWAY = 502
 HTTP_503_SERVICE_UNAVAILABLE = 503
 HTTP_504_GATEWAY_TIMEOUT = 504
 
-__all__ = [n for n in globals() if n.startswith("HTTP_")]
-# 每个常量与 http.HTTPStatus 的对应成员一致，保证不会写错数字。
+# WebSocket 关闭码，与 Starlette 的 ``starlette.status`` 一致。
+WS_1000_NORMAL_CLOSURE = 1000
+WS_1001_GOING_AWAY = 1001
+WS_1002_PROTOCOL_ERROR = 1002
+WS_1003_UNSUPPORTED_DATA = 1003
+WS_1005_NO_STATUS_RCVD = 1005
+WS_1006_ABNORMAL_CLOSURE = 1006
+WS_1007_INVALID_FRAME_PAYLOAD_DATA = 1007
+WS_1008_POLICY_VIOLATION = 1008
+WS_1009_MESSAGE_TOO_BIG = 1009
+WS_1010_MANDATORY_EXT = 1010
+WS_1011_INTERNAL_ERROR = 1011
+WS_1012_SERVICE_RESTART = 1012
+WS_1013_TRY_AGAIN_LATER = 1013
+WS_1014_BAD_GATEWAY = 1014
+WS_1015_TLS_HANDSHAKE = 1015
+
+__all__ = [n for n in globals() if n.startswith(("HTTP_", "WS_"))]
+# 每个 HTTP 常量与 http.HTTPStatus 的对应成员一致，保证不会写错数字。
 # 422 例外：RFC 9110 把它改名为 UNPROCESSABLE_CONTENT，FastAPI 仍用旧名，这里跟随 FastAPI。
 for _n in __all__:
+    if not _n.startswith("HTTP_"):
+        continue
     _member = HTTPStatus(globals()[_n])
     if _member.value != 422:
         assert _n == f"HTTP_{_member.value}_{_member.name}", _n

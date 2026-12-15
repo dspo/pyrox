@@ -96,7 +96,7 @@ impl PyroxService {
         self.handle_in_span(state, req).instrument(span).await
     }
 
-    async fn handle_in_span(&self, state: RouteState, req: Request<Body>) -> Response<Body> {
+    async fn handle_in_span(&self, state: RouteState, mut req: Request<Body>) -> Response<Body> {
         let RouteState { svc, route, .. } = state;
         let (path, query) = split_uri(req.uri());
         let path_params: HashMap<String, String> = req.extensions().get::<HashMap<String, String>>().cloned().unwrap_or_default();
@@ -105,7 +105,14 @@ impl PyroxService {
         let req_info: (String, Vec<(String, String)>) = (req.method().to_string(), req.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect());
 
         // 同一请求内各阶段共享的状态：一个 Python 字典，过滤器写入，handler 可读。
-        let ctx_state: Py<PyDict> = Python::attach(|py| PyDict::new(py).unbind());
+        // ``set_headers`` / ``del_headers`` 是过滤器在 rewrite 阶段设置、转发到远程上游时应用的
+        // 请求头修改（所有过滤器与阶段共享同一份 dict / list）。
+        let ctx_state: Py<PyDict> = Python::attach(|py| {
+            let state = PyDict::new(py);
+            let _ = state.set_item("set_headers", PyDict::new(py));
+            let _ = state.set_item("del_headers", PyList::empty(py));
+            state.unbind()
+        });
 
         // 过滤器按作用域排序：全局 → Service → Route；同一作用域内按优先级降序。
         let mut filters: Vec<&Filter> = Vec::new();
@@ -121,6 +128,15 @@ impl PyroxService {
                     return resp;
                 }
             }
+        }
+
+        // 过滤器写入的请求头修改：只影响转发到远程上游的请求（本地 handler 看到原始请求头）。
+        let header_overrides = Python::attach(|py| read_header_overrides(py, &ctx_state)).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "读取过滤器设置的请求头失败");
+            HeaderOverrides::default()
+        });
+        if !header_overrides.is_empty() {
+            req.extensions_mut().insert(header_overrides);
         }
 
         // balancer 阶段：过滤器可以选择上游节点；未干预时由 Service 加权轮询。
@@ -181,13 +197,17 @@ impl PyroxService {
           Ok(b) => b,
           Err(e) => return plain(StatusCode::BAD_REQUEST, &e.to_string()),
       };
+      let overrides = parts.extensions.get::<HeaderOverrides>().cloned().unwrap_or_default();
       let mut tried: Vec<String> = Vec::new();
       loop {
           let Some(node) = cluster.pick(&tried) else { break };
-          let upstream_req = match build_upstream_request(&parts, Body::from(bytes.clone()), path, query, node.addr.as_str(), cluster) {
+          let mut upstream_req = match build_upstream_request(&parts, Body::from(bytes.clone()), path, query, node.addr.as_str(), cluster) {
               Ok(r) => r,
               Err(e) => return plain(StatusCode::BAD_GATEWAY, &e),
           };
+          if let Err(e) = apply_header_overrides(upstream_req.headers_mut(), &overrides) {
+              return plain(StatusCode::BAD_GATEWAY, &e);
+          }
           let timeout = Duration::from_secs(cluster.timeout_secs.max(1));
           match tokio::time::timeout(timeout, self.snapshots.load().client.request(upstream_req)).await {
               Ok(Ok(resp)) => return to_axum_response(resp),
@@ -792,6 +812,57 @@ fn response_from_py(obj: &Py<PyAny>) -> Response<Body> {
     }
 }
 
+/// 过滤器写入的转发请求头修改：由 Rust 在转发到远程上游时应用。只影响转发，不影响本地请求。
+#[derive(Clone, Default)]
+struct HeaderOverrides {
+    set: Vec<(String, String)>,
+    delete: Vec<String>,
+}
+
+impl HeaderOverrides {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.delete.is_empty()
+    }
+}
+
+/// 读取共享 ctx 上的 ``set_headers``（dict[str, str]）与 ``del_headers``（list[str]）。
+fn read_header_overrides(py: Python<'_>, ctx_state: &Py<PyDict>) -> PyResult<HeaderOverrides> {
+    let state = ctx_state.bind(py);
+    let mut overrides = HeaderOverrides::default();
+    if let Ok(Some(value)) = state.get_item("set_headers") {
+        if let Ok(dict) = value.cast::<PyDict>() {
+            for (k, v) in dict.iter() {
+                overrides.set.push((k.extract::<String>()?, v.extract::<String>()?));
+            }
+        }
+    }
+    if let Ok(Some(value)) = state.get_item("del_headers") {
+        if let Ok(list) = value.cast::<PyList>() {
+            for item in list.iter() {
+                overrides.delete.push(item.extract::<String>()?);
+            }
+        }
+    }
+    Ok(overrides)
+}
+
+/// 把 ``set_headers`` / ``del_headers`` 应用到转发请求：先删除再设置，``set_headers`` 可以覆盖
+/// ``pass_host`` 设置的 ``Host``。
+fn apply_header_overrides(headers: &mut hyper::http::HeaderMap, overrides: &HeaderOverrides) -> Result<(), String> {
+    for name in &overrides.delete {
+        let header_name = hyper::http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| format!("无效的 del_headers 名称 {name:?}: {e}"))?;
+        headers.remove(header_name);
+    }
+    for (name, value) in &overrides.set {
+        let header_name = hyper::http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| format!("无效的 set_headers 名称 {name:?}: {e}"))?;
+        let header_value = HeaderValue::from_str(value).map_err(|e| format!("无效的 set_headers 值 {name:?}: {e}"))?;
+        headers.insert(header_name, header_value);
+    }
+    Ok(())
+}
+
 /// 请求生命周期的阶段，与 APISIX 一致。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -839,7 +910,15 @@ fn filter_ctx(
     path_params: &HashMap<String, String>,
 ) -> PyResult<Py<PyAny>> {
     let ctx = PyDict::new(py);
-    ctx.set_item("state", ctx_state.bind(py))?;
+    let state = ctx_state.bind(py);
+    ctx.set_item("state", state)?;
+    // 转发请求头的修改入口：所有过滤器与阶段共享同一份 dict / list（handle_in_span 初始化）。
+    if let Ok(set_headers) = state.get_item("set_headers") {
+        ctx.set_item("set_headers", set_headers)?;
+    }
+    if let Ok(del_headers) = state.get_item("del_headers") {
+        ctx.set_item("del_headers", del_headers)?;
+    }
     ctx.set_item("path", path)?;
     ctx.set_item("query", query)?;
     let pp = PyDict::new(py);
@@ -945,6 +1024,83 @@ fn run_log_filters(filters: &[&Filter], ctx_state: Py<PyDict>, resp: &Response<B
             }
         }
     });
+}
+
+/// 请求是否已经是 HTTPS：URI scheme 为 https，或反向代理设置了 ``X-Forwarded-Proto: https``。
+fn request_is_https(req: &Request) -> bool {
+    if req.uri().scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    req.headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|value| value.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+/// HTTP → HTTPS 重定向中间件：非 HTTPS 请求 301 到 ``https://{Host}{path_and_query}``。
+async fn https_redirect_middleware(req: Request, next: axum::middleware::Next) -> Response<Body> {
+    if request_is_https(&req) {
+        return next.run(req).await;
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
+        .unwrap_or_else(|| "localhost".to_string());
+    let path_and_query = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let location = format!("https://{host}{path_and_query}");
+    Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Host 头规范化：去掉端口，转小写；IPv6 字面量保留方括号。
+fn normalize_host(raw: &str) -> String {
+    let raw = raw.trim();
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => &raw[..end + 2],
+            None => raw,
+        }
+    } else if raw.matches(':').count() == 1 {
+        match raw.rfind(':') {
+            Some(idx) => &raw[..idx],
+            None => raw,
+        }
+    } else {
+        raw
+    };
+    host.trim().to_ascii_lowercase()
+}
+
+/// Host 是否被允许：``*`` 允许全部；精确匹配；``*.example.com`` 只匹配一级子域名。
+fn host_allowed(raw_host: &str, allowed_hosts: &[String]) -> bool {
+    let host = normalize_host(raw_host);
+    for pattern in allowed_hosts {
+        let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+        if pattern.is_empty() {
+            continue;
+        }
+        if pattern == "*" {
+            return true;
+        }
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            if let Some(label) = host.strip_suffix(&format!(".{suffix}")) {
+                if !label.is_empty() && !label.contains('.') {
+                    return true;
+                }
+            }
+        } else if host == pattern {
+            return true;
+        }
+    }
+    false
 }
 
 /// 把 Python 声明的路由逐条注册到 Axum 的 Router 上。
@@ -1063,6 +1219,29 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
             .compress_when(predicate);
         router = router.layer(layer);
     }
+    // Host 校验：只允许白名单中的 Host 头，不匹配返回 400。挂在 HTTPS 重定向之内（先重定向，再校验 Host）。
+    if let Some(trusted) = &topo.trusted_hosts {
+        let allowed = trusted.allowed_hosts.clone();
+        let layer = tower_http::validate_request::ValidateRequestHeaderLayer::custom(
+            move |req: &mut Request| -> Result<(), Response<Body>> {
+                let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+                if host_allowed(host, &allowed) {
+                    Ok(())
+                } else {
+                    Err(Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(Body::from("Invalid host header\n"))
+                        .unwrap())
+                }
+            },
+        );
+        router = router.layer(layer);
+    }
+    // HTTP → HTTPS 重定向：挂在最外层（CORS、压缩与业务逻辑之外），重定向发生在任何业务逻辑之前。
+    if topo.https_redirect {
+        router = router.layer(axum::middleware::from_fn(https_redirect_middleware));
+    }
     router
 }
 
@@ -1109,8 +1288,10 @@ async fn handle_ws_inner(local: Arc<pyrox_rt::PyCallable>, socket: axum::extract
     let traceparent = crate::telemetry::current_traceparent().unwrap_or_default();
     // 同一连接内共享的上下文字典：与 HTTP 请求的 ctx_state 同形（traceparent、__dep_cleanup__ 等）。
     // ``__websocket__`` 是 ``_step_websocket`` 读取 socket 的键。
-    let built = Python::attach(|py| -> PyResult<(Py<PyDict>, Py<PyAny>, Py<PyAny>)> {
-        let ws = crate::websocket::WebSocket::new(socket).into_py(py)?;
+    let built = Python::attach(|py| -> PyResult<(Py<PyDict>, Py<PyAny>, Py<PyAny>, crate::websocket::WebSocketCloser)> {
+        let socket_obj = crate::websocket::WebSocket::new(socket);
+        let closer = socket_obj.closer();
+        let ws = socket_obj.into_py(py)?;
         let ctx = PyDict::new(py);
         ctx.set_item("traceparent", traceparent)?;
         ctx.set_item("__websocket__", &ws)?;
@@ -1120,9 +1301,9 @@ async fn handle_ws_inner(local: Arc<pyrox_rt::PyCallable>, socket: axum::extract
         }
         ctx.set_item("path_params", pp)?;
         let args = PyList::new(py, vec![ws.clone_ref(py).into_any()])?.unbind().into_any();
-        Ok((ctx.unbind(), ws.into_any(), args))
+        Ok((ctx.unbind(), ws.into_any(), args, closer))
     });
-    let (ctx_state, ws_obj, args) = match built {
+    let (ctx_state, ws_obj, args, closer) = match built {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, "构造 WebSocket 对象失败");
@@ -1130,22 +1311,52 @@ async fn handle_ws_inner(local: Arc<pyrox_rt::PyCallable>, socket: axum::extract
         }
     };
     let result = local.call_with_context_dict(args, Python::attach(|py| ctx_state.clone_ref(py))).await;
+    let mut close_code: u16 = 1000;
+    let mut close_reason = String::new();
     if let Err(e) = result {
-        // WebSocketDisconnect 是正常的结束方式（对端关闭后 handler 的 receive_* 抛出），不是错误。
-        let is_disconnect = Python::attach(|py| -> bool {
-            let cls = py.import("pyrox._signature").and_then(|m| m.getattr("WebSocketDisconnect")).ok();
-            cls.is_some_and(|cls| e.matches(py, &cls).unwrap_or(false))
-        });
-        if !is_disconnect {
+        let (is_disconnect, websocket_exception) = Python::attach(|py| classify_ws_error(py, &e, ws_obj.bind(py)));
+        if let Some((code, reason)) = websocket_exception {
+            close_code = code;
+            close_reason = reason;
+        } else if !is_disconnect {
+            // WebSocketDisconnect 是正常的结束方式（对端关闭后 handler 的 receive_* 抛出），不是错误。
             tracing::error!(error = %e, "WebSocket handler 抛出异常");
         }
     }
-    // handler 结束：发送 Close 帧（1000）并关闭连接。close() 返回 awaitable，等它完成，
-    // 保证 Close 帧在连接被丢弃前发出。
-    let coro = Python::attach(|py| -> Option<Py<PyAny>> { ws_obj.bind(py).call_method1("close", (1000, "")).ok().map(|c| c.unbind()) });
-    if let Some(coro) = coro {
-        let _ = local.await_with_context_dict(coro, ctx_state).await;
+    // handler 结束：发送 Close 帧并关闭连接（默认 1000；WebSocketException 按指定 code/reason）。
+    // 直接在 Rust 侧关闭：handler 返回后当前是 Tokio 工作线程，没有运行中的 Python 事件循环。
+    closer.close(close_code, &close_reason).await;
+}
+
+/// 判断 WebSocket handler 抛出的异常类型：
+/// - ``(true, None)``：对端关闭（``WebSocketDisconnect``），是正常结束；
+/// - ``(false, Some((code, reason)))``：``WebSocketException``；accept 之前抛出按 1002，否则用给定 code/reason；
+/// - ``(false, None)``：其他异常。
+fn classify_ws_error(py: Python<'_>, err: &PyErr, ws_obj: &Bound<'_, PyAny>) -> (bool, Option<(u16, String)>) {
+    let sig = match py.import("pyrox._signature") {
+        Ok(m) => m,
+        Err(_) => return (false, None),
+    };
+    if let Ok(cls) = sig.getattr("WebSocketDisconnect") {
+        if err.matches(py, &cls).unwrap_or(false) {
+            return (true, None);
+        }
     }
+    let Ok(cls) = sig.getattr("WebSocketException") else { return (false, None); };
+    if !err.matches(py, &cls).unwrap_or(false) {
+        return (false, None);
+    }
+    let value = err.value(py);
+    let code: u16 = value.getattr("code").ok().and_then(|v| v.extract().ok()).unwrap_or(1000);
+    let reason: String = value
+        .getattr("reason")
+        .ok()
+        .and_then(|v| v.extract::<Option<String>>().ok())
+        .flatten()
+        .unwrap_or_default();
+    // pyrox 的握手在 handler 运行前已经完成，无法真正拒绝握手：accept() 之前抛出按 1002 关闭。
+    let accepted = ws_obj.getattr("accepted").and_then(|v| v.extract::<bool>()).unwrap_or(false);
+    if accepted { (false, Some((code, reason))) } else { (false, Some((1002, String::new()))) }
 }
 
 #[cfg(test)]
@@ -1182,5 +1393,41 @@ mod static_path_tests {
     fn prefix_only_stripped_at_segment_boundary() {
         let d = dir(Some("/static"));
         assert_eq!(static_relative_path(&d, "/staticfoo/x"), "staticfoo/x");
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::{apply_header_overrides, host_allowed, normalize_host, HeaderOverrides};
+    use hyper::http::{header, HeaderMap, HeaderValue};
+
+    #[test]
+    fn trusted_host_matching_rules() {
+        let allowed: Vec<String> = vec!["api.example.com".into(), "*.example.com".into()];
+        assert!(host_allowed("api.example.com", &allowed));
+        assert!(host_allowed("API.Example.COM:8080", &allowed));
+        assert!(host_allowed("a.example.com", &allowed));
+        assert!(host_allowed("a.example.com:443", &allowed));
+        assert!(!host_allowed("example.com", &allowed));
+        assert!(!host_allowed("a.b.example.com", &allowed));
+        assert!(!host_allowed("evil.com", &allowed));
+        assert!(host_allowed("anything.test", &["*".to_string()]));
+        assert_eq!(normalize_host("[::1]:8080"), "[::1]");
+        assert_eq!(normalize_host("[::1]"), "[::1]");
+    }
+
+    #[test]
+    fn header_overrides_delete_then_set() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_static("a=1"));
+        headers.insert(header::HOST, HeaderValue::from_static("pass-host"));
+        let overrides = HeaderOverrides {
+            set: vec![("X-Request-Id".into(), "abc".into()), ("Host".into(), "rewritten".into())],
+            delete: vec!["Cookie".into(), "X-Absent".into()],
+        };
+        apply_header_overrides(&mut headers, &overrides).unwrap();
+        assert!(!headers.contains_key(header::COOKIE));
+        assert_eq!(headers.get("x-request-id").and_then(|v| v.to_str().ok()), Some("abc"));
+        assert_eq!(headers.get(header::HOST).and_then(|v| v.to_str().ok()), Some("rewritten"));
     }
 }

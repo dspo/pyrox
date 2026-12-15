@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use tokio::sync::Mutex;
@@ -821,6 +822,16 @@ impl Request {
         self.headers.get(hyper::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
     }
 
+    /// ``Authorization: Basic`` 的解析结果：``(username, password)`` 元组；没有 `Authorization`、
+    /// 不是 Basic、base64 非法或解码结果不是 ASCII / 不含冒号时为 None。与 Starlette 的
+    /// ``Request.auth``（``HTTPBasicCredentials``）一致。Bearer 等其他方案返回 None，业务身份用
+    /// ``auth_subject()``。
+    #[getter]
+    pub fn auth(&self) -> Option<(String, String)> {
+        let raw = self.headers.get(hyper::http::header::AUTHORIZATION)?.to_str().ok()?;
+        parse_basic_auth(raw)
+    }
+
     /// 客户端是否已经断开连接（与 Starlette 的 ``Request.is_disconnected`` 同名，同步方法）。
     ///
     /// 基于请求体流的状态：客户端在请求体**尚未传完**时断开，读取请求体会失败，此后返回 True。
@@ -828,6 +839,21 @@ impl Request {
     pub fn is_disconnected(&self) -> bool {
         self.body_inner.is_disconnected()
     }
+}
+
+/// 解析 ``Authorization: Basic base64(username:password)``；不合法时返回 None。
+fn parse_basic_auth(raw: &str) -> Option<(String, String)> {
+    let (scheme, encoded) = raw.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
+    if !decoded.is_ascii() {
+        return None;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    let (username, password) = text.split_once(':')?;
+    Some((username.to_string(), password.to_string()))
 }
 
 /// 解析 Cookie 头：``a=1; b=2``，名字与值都去掉首尾空白，值两端的引号去掉。
@@ -932,6 +958,32 @@ mod cookie_tests {
         assert_eq!(parse_cookies("  s = \"x y\" "), vec![("s".into(), "x y".into())]);
         assert!(parse_cookies("novalue; =empty").is_empty());
         assert!(parse_cookies("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::parse_basic_auth;
+    use base64::Engine as _;
+
+    #[test]
+    fn parses_basic_credentials() {
+        assert_eq!(parse_basic_auth("Basic dXNlcjpwYXNz"), Some(("user".to_string(), "pass".to_string())));
+        assert_eq!(parse_basic_auth("basic dXNlcjpwYXNz"), Some(("user".to_string(), "pass".to_string())));
+        // 密码里可以有冒号，只按第一个冒号切分。
+        let encoded = base64::engine::general_purpose::STANDARD.encode("user:pa:ss");
+        assert_eq!(parse_basic_auth(&format!("Basic {encoded}")), Some(("user".to_string(), "pa:ss".to_string())));
+    }
+
+    #[test]
+    fn rejects_non_basic_or_malformed() {
+        assert_eq!(parse_basic_auth("Bearer token"), None);
+        assert_eq!(parse_basic_auth("Basic !!!"), None);
+        assert_eq!(parse_basic_auth("Basic"), None);
+        let no_colon = base64::engine::general_purpose::STANDARD.encode("username");
+        assert_eq!(parse_basic_auth(&format!("Basic {no_colon}")), None);
+        let non_ascii = base64::engine::general_purpose::STANDARD.encode([0xff_u8, b':', b'x']);
+        assert_eq!(parse_basic_auth(&format!("Basic {non_ascii}")), None);
     }
 }
 

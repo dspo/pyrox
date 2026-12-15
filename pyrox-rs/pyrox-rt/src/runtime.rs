@@ -125,6 +125,9 @@ pub fn install_host_module(py: Python<'_>) -> PyResult<()> {
         if existing.hasattr("REQUEST_CONTEXT")? {
             return Ok(());
         }
+        // 已有的同名空模块（类型存根的命名空间包）先移除：PyModule::from_code 在 sys.modules
+        // 已有同名模块时会复用那个对象（PyImport_ExecCodeModule 语义），把它污染成宿主模块。
+        modules_dict.del_item("pyrox_host")?;
     }
     let src = CString::new(include_str!("host_module.py")).unwrap();
     let name = CString::new("pyrox_host").unwrap();

@@ -305,6 +305,13 @@ pub struct Cors {
     pub max_age: Option<u64>,
 }
 
+/// Host 头校验配置：``App(trusted_hosts=TrustedHostLayer(allowed_hosts=[...]))``。
+/// ``"*"`` 允许全部；``*.example.com`` 只匹配一级子域名；不匹配返回 400。
+#[derive(Clone, Debug)]
+pub struct TrustedHosts {
+    pub allowed_hosts: Vec<String>,
+}
+
 /// 响应压缩配置：``App(compress=True)`` / ``CompressionLayer(minimum_size=..., compresslevel=...)``。
 /// 压缩在 Rust 侧由 tower-http 的 CompressionLayer 完成，按 Accept-Encoding 协商。
 #[derive(Clone, Copy, Debug)]
@@ -329,11 +336,15 @@ pub struct Topology {
     pub compress: Option<Compression>,
     /// 跨源资源共享配置：``App(cors=CorsLayer(...))``；由 tower-http 的 CorsLayer 执行。
     pub cors: Option<Cors>,
+    /// HTTP → HTTPS 301 重定向：``App(https_redirect=HTTPSRedirectLayer())``；挂在路由器最外层。
+    pub https_redirect: bool,
+    /// Host 头校验：``App(trusted_hosts=TrustedHostLayer(...))``；None 时不开。
+    pub trusted_hosts: Option<TrustedHosts>,
 }
 
 impl Topology {
     pub fn new(routes: Vec<Route>) -> Topology {
-        Topology { routes, global_filters: Vec::new(), compress: None, cors: None }
+        Topology { routes, global_filters: Vec::new(), compress: None, cors: None, https_redirect: false, trusted_hosts: None }
     }
 
     pub fn with_global_filters(mut self, filters: Vec<Filter>) -> Topology {
@@ -348,6 +359,16 @@ impl Topology {
 
     pub fn with_cors(mut self, cors: Option<Cors>) -> Topology {
         self.cors = cors;
+        self
+    }
+
+    pub fn with_https_redirect(mut self, enabled: bool) -> Topology {
+        self.https_redirect = enabled;
+        self
+    }
+
+    pub fn with_trusted_hosts(mut self, trusted_hosts: Option<TrustedHosts>) -> Topology {
+        self.trusted_hosts = trusted_hosts;
         self
     }
 

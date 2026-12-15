@@ -59,9 +59,9 @@ myapp/
 | 组 | 符号 |
 |---|---|
 | 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig`、`StaticFiles` |
-| 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`StreamingResponse`、`RedirectResponse`、`HTTPException` |
+| 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`StreamingResponse`、`RedirectResponse`、`HTTPException`、`WebSocketException`、`status` |
 | 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Form`、`File`、`UploadFile`、`Depends` |
-| 过滤器与追踪 | `Filter`、`CorsLayer`、`state`、`span`、`current_trace_id` |
+| 过滤器与追踪 | `Filter`、`CorsLayer`、`CompressionLayer`、`HTTPSRedirectLayer`、`TrustedHostLayer`、`state`、`span`、`current_trace_id` |
 
 顶层 `pyrox` 不导出任何符号。
 
@@ -83,7 +83,7 @@ async def create_user(body: CreateUser) -> dict:
     return {"created": body.name}
 ```
 
-需要读请求头、请求体或客户端地址时，用 `Request` 对象。`req.url` 是完整 URL（`http://host/path?query`），`req.base_url` 是 `http://host/`；`req.query` 对同名参数只保留一个，需要全部值时用 `req.query_list`（`dict[str, list[str]]`）。请求头同理：`req.headers.get("X-Forwarded-For")` 只取第一个值，`req.headers.get_list("X-Forwarded-For")` 取同名头的全部值，`req.headers.multi_items()` 取全部 `(name, value)` 对，顺序都按出现顺序保留。
+需要读请求头、请求体或客户端地址时，用 `Request` 对象。`req.url` 是完整 URL（`http://host/path?query`），`req.base_url` 是 `http://host/`；`req.query` 对同名参数只保留一个，需要全部值时用 `req.query_list`（`dict[str, list[str]]`）。请求头同理：`req.headers.get("X-Forwarded-For")` 只取第一个值，`req.headers.get_list("X-Forwarded-For")` 取同名头的全部值，`req.headers.multi_items()` 取全部 `(name, value)` 对，顺序都按出现顺序保留。`req.auth` 是 `Authorization: Basic` 的解析结果：`(username, password)` 元组，没有、不是 Basic 或格式不合法时为 `None`（与 Starlette 的 `Request.auth` 一致；Bearer 等业务身份仍用 `auth_subject()`）。
 
 查询参数可以声明为列表：`?tags=a&tags=b` 绑定为 `["a", "b"]`，元素类型由注解转换，`Query(min_length=...)` 等约束作用于元素个数。`Query()` 标记可以省略，`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 行为相同（`tuple` / `set` / `frozenset` 也支持）:
 
@@ -201,6 +201,8 @@ async def teapot(exc):
 
 处理器在 handler **或依赖**抛出匹配的异常时生成响应。类键按 `type(exc).__mro__` 找最近的匹配类，更具体的子类优先；签名可以是 `handler(exc)` 或 `handler(exc, request)`，同步或 async，返回值走正常的响应转换（字典序列化为 JSON，`Response` 对象按其内容构造）。没有匹配的处理器的异常原样抛出，由引擎按 500 处理（`ParameterError` 仍走 400 / 422）；处理器本身抛出的异常向上传递。路由只能捕获**注册时**已存在的处理器：注册会把处理器快照到每条已有的路由上。
 
+WebSocket handler 主动关闭连接时抛 `WebSocketException(code=..., reason=...)`，关闭码常量在 `pyrox.status`（如 `status.WS_1008_POLICY_VIOLATION`）。`await socket.accept()` 之后抛出会以给定 `code` / `reason` 发送 Close 帧；pyrox 的握手在 handler 运行前已由引擎完成（`accept()` 是兼容用的 no-op），因此在 `accept()` 之前抛出时无法拒绝握手，会立即以 `1002`（协议错误）关闭连接。
+
 ## 依赖注入
 
 依赖是一个普通函数，签名与 handler 用同一套规则：可以用参数标记（`Header()`、`Query()`），也可以依赖其他依赖，因此可以嵌套。
@@ -301,6 +303,8 @@ async def me(user = state("user")) -> dict:
 
 `ctx["state"]` 在整个请求生命周期内共享：过滤器写入，handler 用 `state("key")` 读取，是同一个对象。可以放任何 Python 对象，不需要序列化。
 
+`rewrite` 阶段可以用 `ctx["set_headers"]`（`dict[str, str]`）与 `ctx["del_headers"]`（`list[str]`）修改转发到远程上游（`Upstream.remote`）的请求头：`set_headers` 覆盖同名头（包括 `Host`，在 `pass_host` 之后生效），`del_headers` 删除同名头。它们只影响转发，本地 handler 的 `req.headers` 看到的仍是原始请求头。
+
 过滤器可以挂在 `Route`、`Service` 或 `GatewayConfig(filters=[...])`（全局）上。
 
 ### CORS
@@ -325,6 +329,22 @@ app = App(filters=[CorsLayer(
 
 过滤链上有 `access` 阶段的过滤器时，引擎会为路由补注册 `OPTIONS` 方法，预检请求才能到达过滤器（否则 Axum 在过滤器之前就返回 405）。
 
+### HTTPS 重定向与 Host 校验
+
+`HTTPSRedirectLayer` 与 `TrustedHostLayer` 对应 Starlette 的 `HTTPSRedirectMiddleware` / `TrustedHostMiddleware`，配置描述符在 Rust 侧生效：
+
+```python
+from pyrox.http import App, HTTPSRedirectLayer, TrustedHostLayer
+
+app = App(
+    https_redirect=HTTPSRedirectLayer(),
+    trusted_hosts=TrustedHostLayer(allowed_hosts=["example.com", "*.example.com"]),
+)
+```
+
+- `HTTPSRedirectLayer`：请求 URI scheme 为 `https` 或带 `X-Forwarded-Proto: https` 时放行；否则返回 `301`，`Location: https://{Host}{path_and_query}`。挂在路由器最外层（CORS、压缩与业务逻辑之外）。不处理 WebSocket 升级请求。
+- `TrustedHostLayer`：只允许 `allowed_hosts` 中的 Host（默认 `["*"]`，全部允许）；`*.example.com` 只匹配一级子域名（`a.example.com`，不匹配 `example.com`、`a.b.example.com`）；Host 不匹配返回 `400`。校验在 HTTPS 重定向之内（先重定向，再校验 Host）。
+
 ## 测试
 
 `pyrox.testing.Client` 在进程内把 HTTP 请求分发给引擎，不开端口、不起进程、不注册热重载，对标 FastAPI 的 `TestClient`。它不是测试框架，用 pytest、unittest 写断言即可：
@@ -342,7 +362,7 @@ r = client.post("/api/login", json={"phone": "139000000", "password": "xmj123456
 assert "xmj_session" in r.cookies
 ```
 
-- `Client(app)` 从 `App` 实例读取 `routes` / `cors` / `compress` 构造拓扑，不需要 `gateway_config.py`；`Client(gateway_config)` 也接受 `GatewayConfig`（需要 `Service`、静态文件等时用）。`config_dir=` 指定静态目录相对路径的基准目录（默认当前工作目录），`base_url=` 是请求前缀与默认 `Host`（默认 `http://testserver`）。
+- `Client(app)` 从 `App` 实例读取 `routes` / `cors` / `compress` / `https_redirect` / `trusted_hosts` 构造拓扑，不需要 `gateway_config.py`；`Client(gateway_config)` 也接受 `GatewayConfig`（需要 `Service`、静态文件等时用）。`config_dir=` 指定静态目录相对路径的基准目录（默认当前工作目录），`base_url=` 是请求前缀与默认 `Host`（默认 `http://testserver`）。
 - `request()` / `get()` / `post()` / `put()` / `patch()` / `delete()` / `head()` / `options()` 支持 `params`、`headers`、`cookies`、`json`、`data`、`files`、`content`；`files={"file": ("a.txt", b"abc")}` 编码为 `multipart/form-data`，handler 收到 `UploadFile`。
 - 返回的 `Response` 有 `status_code`、`headers`（与 `pyrox.http.Headers` 同一类型：大小写不敏感、`get_list` 取同名多值、`multi_items` 取全部对）、`text`、`content`、`json()` 与 `cookies`。流式响应（`StreamingResponse` / `FileResponse`）会完整读完再返回。
 - 会话 Cookie：响应里的 `Set-Cookie` 自动保存到 `client.cookies`，后续请求自动带上；本次请求的 `cookies=` 可覆盖同名会话 Cookie（与 `requests.Session` / `httpx.Client` 的语义一致）。

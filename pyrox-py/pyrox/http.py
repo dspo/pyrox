@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, Generic, Literal, Ty
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
+from pyrox import status
+
 from pyrox._signature import (
     Headers,
     HTTPError,
@@ -70,7 +72,7 @@ except ImportError:  # pragma: no cover
         def path(self) -> str: ...
 
 
-from pyrox._signature import WebSocketDisconnect  # noqa: E402
+from pyrox._signature import WebSocketDisconnect, WebSocketException  # noqa: E402
 
 
 class WebSocket:
@@ -87,6 +89,8 @@ class WebSocket:
     这个类**只用于类型注解**，运行期引擎传入的是 Rust 实现的对象（``pyrox_core`` 的 ``WebSocket``）。
     ``accept()`` 只为与 FastAPI 的写法兼容：握手在 handler 调用之前已经由引擎完成（101），调用它不做任何事情。
     ``receive_*()`` 在对端关闭连接时抛 :class:`WebSocketDisconnect`；handler 返回时引擎自动发送 Close 帧。
+    主动关闭连接抛 :class:`WebSocketException`：``accept()`` 之后抛出时以给定 code/reason 发送 Close 帧；
+    pyrox 的握手在 handler 运行前已由引擎完成，``accept()`` 之前抛出时以 1002（协议错误）关闭。
     """
 
     async def accept(self, subprotocol: str | None = None) -> None:
@@ -127,7 +131,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 __all__ = [
-    "CompressionLayer", "CorsLayer",
+    "CompressionLayer", "CorsLayer", "HTTPSRedirectLayer", "TrustedHostLayer",
     # 请求与响应
     "Request", "Headers", "Response", "JSONResponse", "RedirectResponse", "HTMLResponse", "PlainTextResponse", "StreamingResponse", "FileResponse",
     # 路由
@@ -137,7 +141,7 @@ __all__ = [
     "Filter",
     # 应用与路由
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
-    "StaticFiles", "WebSocket", "WebSocketDisconnect",
+    "StaticFiles", "WebSocket", "WebSocketDisconnect", "WebSocketException", "status",
     # 依赖
     # 参数标记与依赖：与 FastAPI 同名同形
     "Query", "Path", "Header", "Cookie", "Body", "Form", "File", "UploadFile", "Depends",
@@ -422,6 +426,11 @@ class Filter(BaseModel):
 
     ``priority`` 数值大的先执行；作用域之间固定为：全局 → Service → Route。
 
+    ``rewrite`` 阶段可以用 ``ctx["set_headers"]``（``dict[str, str]``）与 ``ctx["del_headers"]``
+    （``list[str]``）修改转发到远程上游（``Upstream.remote``）的请求头：``set_headers`` 覆盖同名头
+    （包括 ``Host``，在 ``pass_host`` 之后生效），``del_headers`` 删除同名头。它们只影响转发，
+    本地 handler 的 ``req.headers`` 看到的仍是原始请求头。
+
     ``CompressionLayer`` 不是过滤器：放在 ``filters`` 里时会被 ``App`` 提出来交给引擎（见 :class:`CompressionLayer`）。
     """
 
@@ -497,6 +506,36 @@ class CorsLayer(BaseModel):
     @property
     def _app_kwargs(self) -> dict[str, Any]:
         return {"cors": self}
+
+
+class HTTPSRedirectLayer(BaseModel):
+    """把 HTTP 请求 301 重定向到同一 URL 的 HTTPS 版本，对应 Starlette 的 ``HTTPSRedirectMiddleware``。
+
+    .. code-block:: python
+
+        app = App(https_redirect=HTTPSRedirectLayer())
+
+    判断是否 HTTPS：请求 URI 的 scheme 为 ``https``，或带 ``X-Forwarded-Proto: https``
+    （反向代理终止 TLS 时）。非 HTTPS 请求返回 ``301``，``Location`` 为
+    ``https://{Host}{path_and_query}``。挂在路由器最外层（CORS、压缩与业务逻辑之外）。
+    不处理 WebSocket：``ws://`` 升级请求交给部署层。
+    """
+
+
+class TrustedHostLayer(BaseModel):
+    """只允许指定的 Host 头，对应 Starlette 的 ``TrustedHostMiddleware``。
+
+    .. code-block:: python
+
+        app = App(trusted_hosts=TrustedHostLayer(allowed_hosts=["example.com", "*.example.com"]))
+
+    ``"*"`` 允许全部（默认，即不启用校验）。``*.example.com`` 只匹配一级子域名
+    （``a.example.com``），不匹配 ``example.com`` 或 ``a.b.example.com``。
+    Host 不匹配时返回 ``400 Bad Request``。挂在 ``HTTPSRedirectLayer`` 之内（先重定向，再校验 Host）。
+    """
+
+    allowed_hosts: list[str] = Field(default_factory=lambda: ["*"])
+
 
 # 旧名，保留兼容；新代码请用与 tower-http 一致的名称。
 GZipMiddleware = CompressionLayer
@@ -671,6 +710,20 @@ class Service(BaseModel):
         return self
 
 
+def _merge_dependencies(*groups: Sequence[DependsMarker]) -> list[DependsMarker]:
+    """按顺序合并路由级依赖并去重：同一提取函数（与 ``use_cache``）只保留第一次出现。"""
+    merged: list[DependsMarker] = []
+    seen: set[tuple[int, bool]] = set()
+    for group in groups:
+        for dep in group or ():
+            key = (id(getattr(dep, "extractor", dep)), bool(getattr(dep, "use_cache", True)))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(dep)
+    return merged
+
+
 class Route(BaseModel):
     """一条请求匹配规则，只指向一个 Service。
 
@@ -785,13 +838,15 @@ class Route(BaseModel):
         if upstream is None or upstream.kind != "local":
             return
         # 只追加本路由新增的部分：upstream 上已有的依赖来自上一次合并（或 Upstream.local 自己的）。
-        new_deps = self.dependencies[len(upstream.dependencies):]
+        # 去重后 upstream 的依赖始终是 merged 的前缀，len 切片拿到真正新增的部分。
+        merged_deps = _merge_dependencies(upstream.dependencies, self.dependencies)
+        new_deps = merged_deps[len(upstream.dependencies):]
         handlers = dict(upstream.exception_handlers or {})
         if self.exception_handlers:
             handlers.update(self.exception_handlers)
         if not new_deps and (handlers or None) == upstream.exception_handlers:
             return  # 没有新增：Upstream 验证器已经编译过
-        merged = [*upstream.dependencies, *new_deps]
+        merged = merged_deps
         original = getattr(upstream.handler, "__pyrox_original__", upstream.handler)
         rebuilt = Upstream(
             kind="local",
@@ -1287,6 +1342,10 @@ class GatewayConfig(BaseModel):
     compress: CompressionLayer | bool | None = None
     # 跨源资源共享：``App(cors=CorsLayer(...))``；None 时不开。预检与响应头由 Rust 侧 CorsLayer 完成。
     cors: CorsLayer | None = None
+    # HTTP → HTTPS 重定向：``App(https_redirect=HTTPSRedirectLayer())``；None / False 时不开。
+    https_redirect: HTTPSRedirectLayer | bool | None = None
+    # Host 头校验：``App(trusted_hosts=TrustedHostLayer(allowed_hosts=[...]))``；None 时不开。
+    trusted_hosts: TrustedHostLayer | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1310,6 +1369,8 @@ class GatewayConfig(BaseModel):
         # ``True`` -> 默认的 CompressionLayer；``False`` / None -> None。Rust 侧只认 CompressionLayer 或 None。
         if isinstance(self.compress, bool):
             self.compress = CompressionLayer() if self.compress else None
+        if isinstance(self.https_redirect, bool):
+            self.https_redirect = HTTPSRedirectLayer() if self.https_redirect else None
         return self
 
 def collect_routes(*modules_or_objs: object) -> list[Route]:
@@ -1350,6 +1411,9 @@ def collect_routes(*modules_or_objs: object) -> list[Route]:
 class App:
     """应用：路由挂在它上面，对应 FastAPI 的 ``FastAPI()``。
 
+    也可以作为路由分组使用（:class:`Router` 继承自它）：``App(dependencies=[...])`` /
+    ``Router(dependencies=[...])`` 声明的路由级依赖对直接注册或（对 Router）组内全部路由生效。
+
     .. code-block:: python
 
         from pyrox.http import App
@@ -1364,12 +1428,25 @@ class App:
     需要网关能力（负载均衡、全局过滤器）时，用 ``GatewayConfig(app=app)`` 组装。
     """
 
-    def __init__(self, *, filters: list[Filter] | None = None, compress: CompressionLayer | bool | None = None, cors: CorsLayer | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        filters: list[Filter] | None = None,
+        compress: CompressionLayer | bool | None = None,
+        cors: CorsLayer | None = None,
+        https_redirect: HTTPSRedirectLayer | bool | None = None,
+        trusted_hosts: TrustedHostLayer | None = None,
+        dependencies: Sequence[DependsMarker] = (),
+    ) -> None:
         """``filters`` 是对全部路由生效的过滤器；``CompressionLayer`` 放在里面或直接用 ``compress`` 都可以。
 
         ``compress=True`` 用默认参数开压缩，``compress=CompressionLayer(minimum_size=...)`` 自定义，
         ``compress=False`` / ``None`` 不开（默认）。压缩在 Rust 侧完成，见 :class:`CompressionLayer`。
         ``cors=CorsLayer(...)`` 开启跨源共享，预检与响应头由 Rust 侧 ``CorsLayer`` 完成。
+        ``https_redirect=HTTPSRedirectLayer()`` 开启 HTTP → HTTPS 重定向；
+        ``trusted_hosts=TrustedHostLayer(...)`` 校验 Host 头。
+        ``dependencies`` 是对全部路由生效的路由级依赖（在装饰器 ``dependencies=`` 与 handler 的参数
+        依赖之前执行），对应 FastAPI 的 ``APIRouter(dependencies=[...])``。
         """
         self.filters: list[Filter] = []
         # 响应压缩配置；None 时不开。``compress`` 参数与 ``filters`` 里的 CompressionLayer 二选一，同时给出时参数优先。
@@ -1380,17 +1457,33 @@ class App:
             self.compress = compress
         # 跨源资源共享配置；None 时不开。
         self.cors: CorsLayer | None = cors
+        # HTTP → HTTPS 重定向配置；None 时不开。
+        self.https_redirect: HTTPSRedirectLayer | None = None
+        if https_redirect is True:
+            self.https_redirect = HTTPSRedirectLayer()
+        elif isinstance(https_redirect, HTTPSRedirectLayer):
+            self.https_redirect = https_redirect
+        # Host 校验配置；None 时不开。
+        self.trusted_hosts: TrustedHostLayer | None = trusted_hosts if isinstance(trusted_hosts, TrustedHostLayer) else None
         for f in filters or []:
             if isinstance(f, CompressionLayer):
                 self.compress = self.compress or f
             elif isinstance(f, CorsLayer):
                 self.cors = self.cors or f
+            elif isinstance(f, HTTPSRedirectLayer):
+                self.https_redirect = self.https_redirect or f
+            elif isinstance(f, TrustedHostLayer):
+                self.trusted_hosts = self.trusted_hosts or f
             else:
                 self.filters.append(f)
         if isinstance(compress, CompressionLayer):
             self.compress = compress
         elif compress:
             self.compress = CompressionLayer()
+        # 应用级（Router/App）依赖：对全部路由生效，在装饰器参数与 handler 参数依赖之前执行。
+        self.dependencies: list[DependsMarker] = list(dependencies)
+        # 已 include 过的 (router 身份, prefix)：重复 include 同一个 router 不重复追加路由与依赖。
+        self._included: set[tuple[int, str]] = set()
         self._routes: list[Route] = []
         # 已注册的异常处理器：``{异常类或状态码: handler}``。注册时快照到每条已有的路由上，
         # 之后新增的路由在 _add 时带上当时的全部处理器。
@@ -1431,20 +1524,33 @@ class App:
     def include(self, other: "App | Router", *, prefix: str = "", dependencies: Sequence[DependsMarker] = ()) -> None:
         """把另一个 App 或 Router 的路由合并进来，对应 ``include_router``。
 
-        ``dependencies`` 追加到每条路由的路由级依赖上，与 ``prefix`` 叠加；在 handler 之前执行，
+        ``other.dependencies`` 与 ``dependencies`` 参数叠加到每条路由的路由级依赖上（去重，保持
+        router 依赖 → 路由自身依赖 → include 参数依赖的顺序），与 ``prefix`` 叠加；在 handler 之前执行，
         抛出异常则短路。合并进来的路由也会带上本应用已注册的异常处理器。
+
+        幂等：同一个 router 以相同的 ``prefix`` 重复 include 时不重复追加路由与依赖。
         """
+        key = (id(other), prefix)
+        if key in self._included:
+            return
         for r in other.routes:
+            combined = _merge_dependencies(r.dependencies, other.dependencies, dependencies)
+            update: dict[str, Any] = {}
             if prefix:
-                r = r.model_copy(update={"paths": [prefix + p for p in r.paths]})
-            if dependencies:
-                r = r.model_copy(update={"dependencies": [*r.dependencies, *dependencies]})
+                update["paths"] = [prefix + p for p in r.paths]
+            if combined != list(r.dependencies):
+                update["dependencies"] = combined
             if self._exception_handlers:
-                r = r.model_copy(update={"exception_handlers": {**(r.exception_handlers or {}), **self._exception_handlers}})
-            if dependencies or self._exception_handlers:
-                # model_copy 不跑验证器：路由已解析过，这里重新合并进 upstream 并重新编译 handler。
-                r.rebind()
+                handlers = {**(r.exception_handlers or {}), **self._exception_handlers}
+                if handlers != (r.exception_handlers or {}):
+                    update["exception_handlers"] = handlers
+            if update:
+                r = r.model_copy(update=update)
+                if "dependencies" in update or "exception_handlers" in update:
+                    # model_copy 不跑验证器：路由已解析过，这里重新合并进 upstream 并重新编译 handler。
+                    r.rebind()
             self._routes.append(r)
+        self._included.add(key)
 
     def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> None:
         self._routes.append(
@@ -1456,7 +1562,7 @@ class App:
                 status_code=status_code,
                 response_model=response_model,
                 name=name,
-                dependencies=dependencies,
+                dependencies=_merge_dependencies(self.dependencies, dependencies),
                 exception_handlers=dict(self._exception_handlers) if self._exception_handlers else None,
                 upstream=Upstream.local(handler=fn),
             )
@@ -1551,15 +1657,16 @@ class App:
         handler 返回时引擎发送 Close 帧（1000）。``filters`` 对 WebSocket 路由不生效（没有 HTTP 响应可以改写）。
         """
         def deco(fn: F) -> F:
+            deps = _merge_dependencies(self.dependencies, dependencies)
             self._routes.append(
                 Route(
                     path=path,
                     methods=["GET"],
                     filters=[],
                     name=name,
-                    dependencies=dependencies,
+                    dependencies=deps,
                     exception_handlers=dict(self._exception_handlers) if self._exception_handlers else None,
-                    upstream=Upstream.websocket(fn, dependencies),
+                    upstream=Upstream.websocket(fn, deps),
                 )
             )
             return fn
@@ -1574,4 +1681,5 @@ class App:
 
 
 class Router(App):
-    """路由分组，对应 FastAPI 的 ``APIRouter``。用 ``app.include(router, prefix="/users")`` 合并到应用。"""
+    """路由分组，对应 FastAPI 的 ``APIRouter``。``Router(dependencies=[...])`` 声明对组内全部路由
+    生效的路由级依赖；用 ``app.include(router, prefix="/users")`` 合并到应用。"""

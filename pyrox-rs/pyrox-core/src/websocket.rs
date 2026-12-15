@@ -24,17 +24,46 @@ pub struct WebSocket {
     receiver: Arc<Mutex<Option<Receiver>>>,
     /// 是否已经发送过 Close 帧；重复 ``close()`` 不再发送。
     closed: Arc<AtomicBool>,
+    /// handler 是否调用过 ``accept()``。pyrox 的握手在 handler 运行前已由引擎完成（``accept()`` 是
+    /// 兼容用的 no-op），但这个标记用于决定 ``WebSocketException`` 的关闭码：accept 之前抛出按
+    /// ``1002``（协议错误）关闭，accept 之后按异常给出的 ``code`` / ``reason`` 关闭。
+    accepted: Arc<AtomicBool>,
 }
 
 impl WebSocket {
     /// 由升级后的连接构造。调用方随后用 [`Self::into_py`] 取得 Python 对象交给 handler。
     pub fn new(socket: AxumWebSocket) -> Self {
         let (sender, receiver) = socket.split();
-        WebSocket { sender: Arc::new(Mutex::new(Some(sender))), receiver: Arc::new(Mutex::new(Some(receiver))), closed: Arc::new(AtomicBool::new(false)) }
+        WebSocket {
+            sender: Arc::new(Mutex::new(Some(sender))),
+            receiver: Arc::new(Mutex::new(Some(receiver))),
+            closed: Arc::new(AtomicBool::new(false)),
+            accepted: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn into_py(self, py: Python<'_>) -> PyResult<Py<Self>> {
         Py::new(py, self)
+    }
+
+    /// 取得一个可在 Rust 侧直接关闭连接的句柄（与 Python 对象共享发送端与关闭标记）。
+    pub fn closer(&self) -> WebSocketCloser {
+        WebSocketCloser { sender: self.sender.clone(), closed: self.closed.clone() }
+    }
+}
+
+/// 可在 Rust 侧直接关闭连接的句柄：引擎在 handler 返回或抛异常后用它发送 Close 帧，
+/// 不需要经过 Python 事件循环（``future_into_py`` 在 Tokio 工作线程上没有 running loop）。
+#[derive(Clone)]
+pub struct WebSocketCloser {
+    sender: Arc<Mutex<Option<Sender>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl WebSocketCloser {
+    /// 发送 Close 帧并关闭连接；重复调用不做任何事情。
+    pub async fn close(&self, code: u16, reason: &str) {
+        let _ = close(self.sender.clone(), self.closed.clone(), code, reason).await;
     }
 }
 
@@ -116,11 +145,19 @@ async fn unit() -> PyResult<Py<PyAny>> {
 #[pymethods]
 impl WebSocket {
     /// 与 FastAPI 的写法兼容：``await socket.accept()`` 不做任何事情。握手（101）在 handler 调用之前
-    /// 已经由引擎完成；``subprotocol`` 参数被忽略。
+    /// 已经由引擎完成；``subprotocol`` 参数被忽略。调用它会记住 accept 已发生（用于
+    /// ``WebSocketException`` 的关闭码：accept 之前抛出按 1002 关闭，之后按异常给出的 code）。
     #[pyo3(signature = (subprotocol=None))]
     pub fn accept<'py>(&self, py: Python<'py>, subprotocol: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
         let _ = subprotocol;
+        self.accepted.store(true, Ordering::Release);
         pyrox_rt::future_into_py(py, unit())
+    }
+
+    /// handler 是否调用过 ``accept()``（供引擎处理 ``WebSocketException`` 时读取）。
+    #[getter]
+    pub fn accepted(&self) -> bool {
+        self.accepted.load(Ordering::Acquire)
     }
 
     /// 接收一帧文本。连接关闭时抛 ``WebSocketDisconnect``。

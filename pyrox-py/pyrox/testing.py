@@ -322,9 +322,15 @@ def _to_config(app_or_config: Any) -> GatewayConfig:
     if isinstance(app_or_config, GatewayConfig):
         return app_or_config
     if isinstance(app_or_config, App):
-        # 与引擎从模块读取 app 变量时的转换一致：路由、压缩、CORS 进入 GatewayConfig；
-        # App.filters 已经合并到每条路由的 filters 上，不再作为全局过滤器重复传入。
-        return GatewayConfig(routes=app_or_config.routes, compress=app_or_config.compress, cors=app_or_config.cors)
+        # 与引擎从模块读取 app 变量时的转换一致：路由、压缩、CORS、重定向与 Host 校验进入
+        # GatewayConfig；App.filters 已经合并到每条路由的 filters 上，不再作为全局过滤器重复传入。
+        return GatewayConfig(
+            routes=app_or_config.routes,
+            compress=app_or_config.compress,
+            cors=app_or_config.cors,
+            https_redirect=getattr(app_or_config, "https_redirect", None),
+            trusted_hosts=getattr(app_or_config, "trusted_hosts", None),
+        )
     raise TypeError(f"Client 需要 pyrox.http.App 实例或 GatewayConfig，得到 {type(app_or_config).__name__}")
 
 
