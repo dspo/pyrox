@@ -14,6 +14,8 @@ use tokio::sync::Mutex;
 #[pyclass]
 pub struct Body {
     inner: std::sync::Arc<BodyInner>,
+    /// 请求体的 Content-Type 头，multipart 解析需要其中的 boundary。
+    content_type: Option<String>,
 }
 
 struct BodyInner {
@@ -81,6 +83,54 @@ impl Body {
         .into_any())
     }
 
+    /// 解析 multipart/form-data：返回 ``(fields, files)``。
+    /// `fields` 是文本字段的字典；`files` 是 `UploadFile` 的字典，按字段名索引，同名字段只保留第一个。
+    /// 请求体不是 multipart 时抛出 ValueError。
+    fn multipart<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let content_type = self.content_type.clone();
+        Ok(pyrox_rt::future_into_py(py, async move {
+            let bytes = inner.read().await.map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+            let boundary = multer::parse_boundary(content_type.as_deref().unwrap_or(""))
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err("请求体不是 multipart/form-data，缺少 boundary"))?;
+            let mut fields = std::collections::HashMap::new();
+            let mut files: Vec<(String, UploadFile)> = Vec::new();
+            let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) });
+            let mut parser = multer::Multipart::new(stream, boundary);
+            while let Some(part) = parser.next_field().await.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))? {
+                let name = part.name().unwrap_or("").to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let file_name = part.file_name().map(str::to_string);
+                let content_type = part.content_type().map(|s| s.to_string());
+                let data = part.bytes().await.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+                if file_name.is_some() {
+                    files.push((name.clone(), UploadFile { filename: file_name.unwrap_or_default(), content_type, size: data.len() as u64, data: data.to_vec() }));
+                } else {
+                    fields.entry(name).or_insert_with(|| String::from_utf8_lossy(&data).into_owned());
+                }
+            }
+            Python::attach(|py| -> PyResult<_> {
+                let out = PyDict::new(py);
+                let fields_dict = PyDict::new(py);
+                for (k, v) in fields {
+                    fields_dict.set_item(k, v)?;
+                }
+                let files_dict = PyDict::new(py);
+                for (k, f) in files {
+                    if !files_dict.contains(k.as_str())? {
+                        files_dict.set_item(k, Py::new(py, f)?)?;
+                    }
+                }
+                out.set_item("fields", fields_dict)?;
+                out.set_item("files", files_dict)?;
+                Ok(out.into_any().unbind())
+            })
+        })?
+        .into_any())
+    }
+
     /// 把表单编码的请求体解析为字典。
     fn form<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
@@ -89,6 +139,41 @@ impl Body {
             Python::attach(|py| Ok::<_, PyErr>(parse_form(py, &bytes)?.into_any().unbind()))
         })?
         .into_any())
+    }
+}
+
+/// multipart/form-data 中的一个文件部分。
+#[pyclass]
+pub struct UploadFile {
+    filename: String,
+    content_type: Option<String>,
+    size: u64,
+    data: Vec<u8>,
+}
+
+#[pymethods]
+impl UploadFile {
+    /// 客户端提供的文件名。
+    #[getter]
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    /// 该部分的 Content-Type，没有时为 None。
+    #[getter]
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    /// 文件内容的字节数。
+    #[getter]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// 文件内容，返回 bytes。
+    pub fn read(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -231,7 +316,8 @@ impl Request {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
             .filter(|s| !s.is_empty());
-        let body = Py::new(py, Body { inner: std::sync::Arc::new(BodyInner { pending: Mutex::new(Some(body)), bytes: std::sync::OnceLock::new() }) })?;
+        let content_type = parts.headers.get(hyper::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let body = Py::new(py, Body { inner: std::sync::Arc::new(BodyInner { pending: Mutex::new(Some(body)), bytes: std::sync::OnceLock::new() }), content_type })?;
         Ok(Request {
             method: parts.method.as_str().to_string(),
             path: path.to_string(),

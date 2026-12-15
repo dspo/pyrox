@@ -20,7 +20,7 @@ from typing import Annotated, Any, TypeVar
 
 import pydantic
 
-__all__ = ["ParamMarker", "Query", "Path", "Header", "Cookie", "Body"]
+__all__ = ["ParamMarker", "Query", "Path", "Header", "Cookie", "Body", "Form", "File"]
 
 T = TypeVar("T")
 
@@ -44,14 +44,18 @@ class ParamMarker:
         约束通过 ``Annotated[T, Field(**constraints)]`` 交给 Pydantic：``ge``、``le``、``min_length``
         等关键字与 ``pydantic.Field`` 一致。没有约束时只做类型转换。
         """
+        if self.source == "file":
+            return  # UploadFile 由引擎构造，不经过 Pydantic
         self._adapter = pydantic.TypeAdapter(target if target is not None else Any)
         if self.constraints:
             # 约束只对 Optional 的非 None 分支生效：str | None 不应因为 Field(min_length=1) 而拒绝 None。
             self._constraint = pydantic.TypeAdapter(Annotated[(target, pydantic.Field(**self.constraints))])
 
     def validate(self, name: str, value: Any) -> Any:
+        if self._adapter is None:
+            return value
         try:
-            value = self._adapter.validate_python(value) if self._adapter else value
+            value = self._adapter.validate_python(value)
             # None 已通过类型校验；约束（ge、min_length 等）只针对有值的情形。
             if self._constraint is not None and value is not None:
                 value = self._constraint.validate_python(value)
@@ -99,3 +103,21 @@ class Body(ParamMarker):
     """
 
     source = "body"
+
+
+class Form(ParamMarker):
+    """从表单取值：``application/x-www-form-urlencoded`` 或 ``multipart/form-data`` 的文本字段。
+
+    ``title: Annotated[str, Form()]``。与 ``File()`` 参数共存时共享同一次 multipart 解析。
+    """
+
+    source = "form"
+
+
+class File(ParamMarker):
+    """从 ``multipart/form-data`` 的文件部分取值：``avatar: Annotated[UploadFile, File()]``。
+
+    值是 :class:`pyrox.http.UploadFile`，有 ``filename``、``content_type``、``size``、``read()``。
+    """
+
+    source = "file"

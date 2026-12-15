@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 
 from pyrox._depends import DependsMarker, Extractor  # noqa: F401
-from pyrox._params import Body, Cookie, Header, ParamMarker, Path, Query  # noqa: F401
+from pyrox._params import Body, Cookie, File, Form, Header, ParamMarker, Path, Query  # noqa: F401
 
 import pydantic
 
@@ -198,6 +198,30 @@ def _step_request() -> Extractor:
     return extract
 
 
+def _step_response() -> Extractor:
+    """注入一个空的 Response 对象：handler 可以设置 headers / status_code，返回字典时由包装函数合并。"""
+    from pyrox.http import Response
+
+    async def extract(req: Any, context: dict[str, Any]) -> Any:
+        return Response()
+
+    return extract
+
+
+def _merge_response(result: Any, res: Any) -> Any:
+    """handler 返回字典且修改过注入的 Response 时，把 status_code / headers 合并到响应上。
+
+    返回值是 Response 对象时以返回值为准，不合并。
+    """
+    from pyrox.http import Response
+
+    if not isinstance(res, Response) or isinstance(result, Response):
+        return result
+    if res.status_code == 200 and not res.headers:
+        return result  # 没有修改，不必包装
+    return Response(json_body=result, status_code=res.status_code, headers=dict(res.headers))
+
+
 def _step_depends(marker: DependsMarker) -> Extractor:
     extractor = marker.extractor
 
@@ -226,15 +250,19 @@ def _step_param(name: str, target: Any, has_default: bool, default: Any, marker:
             return req.cookies.get(key)
         if source == "body":
             return context["__body__"].get(key)
+        if source == "form":
+            return context["__form__"][0].get(key)
+        if source == "file":
+            return context["__form__"][1].get(key)
         # 没有标记：先查路径参数，再查查询参数。
         raw = req.path_params.get(name)
         return raw if raw is not None else req.query.get(name)
 
     def finish(raw: Any) -> Any:
         if marker is not None:
-            # 约束在加载期已编译；原始值不是字符串时（例如 JSON 体里的数字）不做字符串转换。
+            # 约束在加载期已编译；原始值不是字符串时（例如 JSON 体里的数字、UploadFile）不做字符串转换。
             value = _convert(name, raw, target) if isinstance(raw, str) else raw
-            return marker.validate(name, value)
+            return marker.validate(name, value)  # File 的 adapter 为 None，validate 原样返回
         return _convert(name, raw, target)
 
     if has_default:
@@ -250,16 +278,17 @@ def _step_param(name: str, target: Any, has_default: bool, default: Any, marker:
                 raise MissingParameter(name)
             return finish(raw)
 
-    return _BodyFieldStep(extract) if source == "body" else extract
+    return _SharedSourceStep(extract, source) if source in ("body", "form", "file") else extract
 
 
-class _BodyFieldStep:
-    """Body 字段的提取步骤：让 compile_handler 能识别它并插入共享的请求体读取。"""
+class _SharedSourceStep:
+    """需要共享读取的提取步骤（Body / Form / File）：让 compile_handler 能识别并插入共享的读取步骤。"""
 
-    __slots__ = ("extract",)
+    __slots__ = ("extract", "source")
 
-    def __init__(self, extract: Extractor) -> None:
+    def __init__(self, extract: Extractor, source: str) -> None:
         self.extract = extract
+        self.source = source
 
     async def __call__(self, req: Any, context: dict[str, Any]) -> Any:
         return await self.extract(req, context)
@@ -269,6 +298,24 @@ def _step_body_fields(fields: list[tuple[str, ParamMarker, Any, bool, Any]]) -> 
     """读取一次 JSON 请求体，放到 ``context["__body__"]``，供各 Body 字段的提取步骤读取。"""
     async def extract(req: Any, context: dict[str, Any]) -> Any:
         context["__body__"] = await req.body.json()
+        return None
+
+    return extract
+
+
+def _step_form_fields() -> Extractor:
+    """解析一次表单，放到 ``context["__form__"] = (fields, files)``，供 Form / File 参数读取。
+
+    ``application/x-www-form-urlencoded`` 走 ``req.body.form()``；``multipart/form-data`` 走
+    ``req.body.multipart()``。两者都没有文件，前者更快。
+    """
+    async def extract(req: Any, context: dict[str, Any]) -> Any:
+        content_type = getattr(req, "content_type", None) or ""
+        if content_type.startswith("multipart/"):
+            parsed = await req.body.multipart()
+            context["__form__"] = (parsed["fields"], parsed["files"])
+        else:
+            context["__form__"] = (await req.body.form(), {})
         return None
 
     return extract
@@ -330,6 +377,17 @@ def _is_request(annotation: Any) -> bool:
     return getattr(annotation, "__name__", None) == "Request"
 
 
+def _is_response(annotation: Any) -> bool:
+    """注解是 :class:`pyrox.http.Response`，或名称为 ``Response`` 的未解析字符串注解。"""
+    from pyrox.http import Response
+
+    if annotation is Response:
+        return True
+    if isinstance(annotation, str):
+        return annotation.strip() == "Response"
+    return getattr(annotation, "__name__", None) == "Response"
+
+
 def _is_body(annotation: Any) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel)
 
@@ -385,6 +443,10 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
     # 2. Request 对象
     if _is_request(annotation) or name == "req":
         return None
+
+    # 2b. Response 对象注入：handler 设置响应头与状态码，返回字典时合并。
+    if _is_response(annotation):
+        return _step_response()
 
     # 4. Pydantic 模型（请求体）
     if _is_body(annotation):
@@ -459,7 +521,7 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
     steps: list[tuple[str, Extractor]] = []
     has_request = False
     has_body = False
-    has_body_fields = False
+    shared_sources: set[str] = set()
 
     for param in parameters:
         name = param.name
@@ -477,14 +539,16 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
             if has_body:
                 raise SignatureError(f"handler {fn_name!r} declares more than one request body parameter")
             has_body = True
-        elif isinstance(extract, _BodyFieldStep):
-            has_body_fields = True
+        elif isinstance(extract, _SharedSourceStep):
+            shared_sources.add(extract.source)
 
         steps.append((name, extract))
 
-    # Body 字段共享一次请求体读取：有字段而没有请求体模型时，在最前面插入读取步骤。
-    if has_body_fields and not has_body:
+    # Body / Form / File 字段各共享一次读取：有字段而没有请求体模型时，在最前面插入读取步骤。
+    if "body" in shared_sources and not has_body:
         steps.insert(0, ("__body__", _step_body_fields([])))
+    if shared_sources & {"form", "file"}:
+        steps.insert(0, ("__form__", _step_form_fields()))
 
     original = fn
 
@@ -493,14 +557,17 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
         async def wrapper(req):  # noqa: ANN001 - 引擎按位置传入
             return await original()
     else:
+        response_param = next((n for n, _ in steps if n in annotations and _is_response(annotations.get(n))), None)
+
         async def wrapper(req):  # noqa: ANN001 - 引擎按位置传入
             context = _request_context()
             kwargs = {}
             for step_name, extract in steps:
                 value = await extract(req, context)
-                if step_name != "__body__":
+                if step_name not in ("__body__", "__form__"):
                     kwargs[step_name] = value
-            return await original(**kwargs)
+            result = await original(**kwargs)
+            return _merge_response(result, kwargs.get(response_param)) if response_param else result
 
     wrapper.__name__ = fn_name
     wrapper.__qualname__ = f"pyrox_handler({getattr(fn, '__qualname__', fn_name)})"

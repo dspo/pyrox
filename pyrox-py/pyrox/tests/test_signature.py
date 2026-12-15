@@ -70,6 +70,11 @@ class FakeBody:
     async def bytes(self):
         return memoryview(self._raw or b"")
 
+    async def multipart(self):
+        if not getattr(self, "is_multipart", False):
+            raise ValueError("请求体不是 multipart/form-data，缺少 boundary")
+        return {"fields": self.fields, "files": self.files}
+
 
 class FakeRequest:
     def __init__(
@@ -944,3 +949,75 @@ def test_depends_and_http_exception_aliases():
     assert http.Depends is http.depends
     assert http.HTTPException is http.HTTPError
     assert issubclass(http.HTTPException, Exception)
+
+
+
+# ---------------------------------------------------------------------------
+# Response 注入、Form、File
+# ---------------------------------------------------------------------------
+
+from pyrox.http import File as _File  # noqa: E402
+from pyrox.http import Form as _Form  # noqa: E402
+from pyrox.http import Response as _Response  # noqa: E402
+
+
+async def _res_handler(res: _Response, name: str = "x") -> dict:
+    res.headers["X-Trace"] = "t1"
+    res.status_code = 201
+    return {"name": name}
+
+
+async def _form_handler(title: _Annotated[str, _Form()], tag: _Annotated[str, _Form()] = "none") -> dict:
+    return {"title": title, "tag": tag}
+
+
+async def _upload_handler(avatar: _Annotated[object, _File()], note: _Annotated[str, _Form()]) -> dict:
+    return {"filename": avatar.filename, "size": avatar.size, "note": note}
+
+
+class _FakeUpload:
+    filename = "a.png"
+    content_type = "image/png"
+    size = 3
+
+    def read(self):
+        return b"abc"
+
+
+def test_response_injection_merges_headers_and_status():
+    """handler 声明 res: Response 时注入空对象；返回字典时合并 headers 与 status_code。"""
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_res_handler)
+    result = run(wrapped(FakeRequest()))
+    assert result.to_http() == (201, {"X-Trace": "t1", "Content-Type": "application/json; charset=utf-8"}, b'{"name": "x"}')
+
+
+def test_form_marker_reads_urlencoded():
+    """Form() 从 application/x-www-form-urlencoded 取值。"""
+    from pyrox._signature import compile_handler
+
+    body = FakeBody(b"title=hi")
+
+    async def _form():
+        return {"title": "hi"}
+
+    body.form = _form  # type: ignore[method-assign]
+    wrapped = compile_handler(_form_handler)
+    req = FakeRequest(body=body)
+    req.content_type = "application/x-www-form-urlencoded"
+    assert run(wrapped(req)) == {"title": "hi", "tag": "none"}
+
+
+def test_file_and_form_share_multipart_parse():
+    """File() 与 Form() 共享一次 multipart 解析：文件部分进 files，文本部分进 fields。"""
+    from pyrox._signature import compile_handler
+
+    body = FakeBody(b"")
+    body.is_multipart = True  # type: ignore[attr-defined]
+    body.fields = {"note": "hello"}  # type: ignore[attr-defined]
+    body.files = {"avatar": _FakeUpload()}  # type: ignore[attr-defined]
+    wrapped = compile_handler(_upload_handler)
+    req = FakeRequest(body=body)
+    req.content_type = "multipart/form-data; boundary=x"
+    assert run(wrapped(req)) == {"filename": "a.png", "size": 3, "note": "hello"}

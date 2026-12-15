@@ -41,6 +41,8 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-stdout = "0.33"
+multer = "3"
+futures-util = "0.3.34"
 
 [dev-dependencies]
 # 测试路由匹配时直接用 Axum 的前缀树（matchit），验证 Python 声明的路径与 Axum 的语义一致。

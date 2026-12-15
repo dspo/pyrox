@@ -40,7 +40,21 @@ from pyrox._signature import (
     error_response,
     ResponseValidationError,
 )
-from pyrox._params import Body, Cookie, Header, ParamMarker, Path, Query  # noqa: F401
+from pyrox._params import Body, Cookie, File, Form, Header, ParamMarker, Path, Query  # noqa: F401
+
+try:
+    # 运行期由引擎提供；纯类型检查环境下退回到只有声明的占位类。
+    from pyrox_core import UploadFile  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+
+    class UploadFile:  # type: ignore[no-redef]
+        """multipart/form-data 中的一个文件部分。运行期由 Rust 引擎提供实例。"""
+
+        filename: str
+        content_type: str | None
+        size: int
+
+        def read(self) -> bytes: ...
 from pyrox._depends import Depends, DependsMarker, T, T_co, depends, state, header, auth_subject, client_ip, trace_id  # noqa: F401
 
 if TYPE_CHECKING:
@@ -58,7 +72,7 @@ __all__ = [
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
     # 依赖
     # 参数标记与依赖：与 FastAPI 同名同形
-    "Query", "Path", "Header", "Cookie", "Body", "Depends",
+    "Query", "Path", "Header", "Cookie", "Body", "Form", "File", "UploadFile", "Depends",
     "depends", "state", "header", "auth_subject", "client_ip", "trace_id", "DependsMarker",
     "HTTPException", "ConstraintViolation", "ResponseValidationError",
     # 链路追踪
