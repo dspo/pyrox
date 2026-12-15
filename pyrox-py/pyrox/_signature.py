@@ -7,6 +7,7 @@ Rust 侧在导入 handler 后调用 ``compile_handler`` 把它包装成接收 ``
 from __future__ import annotations
 
 import importlib
+import contextvars
 import inspect
 import types
 import typing
@@ -198,6 +199,13 @@ def _step_request() -> Extractor:
     return extract
 
 
+def _step_context() -> Extractor:
+    async def extract(req: Any, context: dict[str, Any]) -> Any:
+        return context
+
+    return extract
+
+
 def _step_response() -> Extractor:
     """注入一个空的 Response 对象：handler 可以设置 headers / status_code，返回字典时由包装函数合并。"""
     from pyrox.http import Response
@@ -223,15 +231,55 @@ def _merge_response(result: Any, res: Any) -> Any:
 
 
 def _step_depends(marker: DependsMarker) -> Extractor:
+    """依赖：用与 handler 相同的规则编译 extractor 的签名，因此依赖可以有自己的依赖。
+
+    运行期：
+    - 按 ``id(extractor)`` 缓存结果，同一请求中相同依赖只执行一次（``use_cache=False`` 除外）；
+    - 生成器函数：``next()`` 取值，生成器登记到 ``context["__dep_cleanup__"]``，响应发出后再
+      ``next()`` 一次让 ``finally`` 执行。
+    """
     extractor = marker.extractor
+    cache_key = id(extractor)
+    is_generator = inspect.isgeneratorfunction(extractor) or inspect.isasyncgenfunction(extractor)
+    compiled = _compile_callable(extractor, "dependency")
 
     async def extract(req: Any, context: dict[str, Any]) -> Any:
-        value = extractor(req, context)
-        if inspect.isawaitable(value):
-            value = await value
+        cache = context.setdefault("__pyrox_dep_cache__", {})
+        if marker.use_cache and cache_key in cache:
+            return cache[cache_key]
+        value = await compiled(req)
+        if is_generator:
+            # 生成器依赖：取第一个 yielded 值；清理在请求结束时进行。
+            cleanup = context.setdefault("__dep_cleanup__", [])
+            cleanup.append(value)
+            value = value.__anext__() if inspect.isasyncgen(value) else next(value)
+            if inspect.isawaitable(value):
+                value = await value
+        if marker.use_cache:
+            cache[cache_key] = value
         return value
 
+    # 嵌套依赖中的生成器：子 steps 有生成器时本步骤也标记为生成器，让 handler 知道需要清理。
+    extract.__pyrox_generator__ = is_generator or _has_generator_dependency(getattr(compiled, "__pyrox_steps__", ()))
     return extract
+
+
+async def _run_cleanup(context: dict[str, Any]) -> None:
+    """按注册的逆序结束生成器依赖：再推进一次让 ``finally`` 执行。"""
+    for gen in reversed(context.get("__dep_cleanup__", [])):
+        try:
+            step = gen.__anext__() if inspect.isasyncgen(gen) else next(gen, None)
+            if inspect.isawaitable(step):
+                await step
+        except StopAsyncIteration:
+            pass
+        except StopIteration:
+            pass
+        except Exception:
+            # 清理阶段的异常不能覆盖响应；记录后继续清理其他依赖。
+            import logging
+
+            logging.getLogger("pyrox").exception("dependency cleanup failed")
 
 
 def _step_param(name: str, target: Any, has_default: bool, default: Any, marker: ParamMarker | None = None) -> Extractor:
@@ -444,6 +492,10 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
     if _is_request(annotation) or name == "req":
         return None
 
+    # 2a. 请求上下文：依赖的 ``context: dict`` 参数（``ctx["state"]`` 的载体），与 req 同样注入。
+    if name in ("context", "ctx") and (annotation is _EMPTY or annotation is dict or typing.get_origin(annotation) is dict):
+        return _step_context()
+
     # 2b. Response 对象注入：handler 设置响应头与状态码，返回字典时合并。
     if _is_response(annotation):
         return _step_response()
@@ -475,13 +527,53 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
     """分析 async handler 的签名，返回一个包装函数。
 
     包装函数的第一个参数固定命名为 ``req``，因此引擎会把 Request 对象交给它；它在运行期
-    按加载期生成的计划提取参数，然后以关键字参数调用原函数。
+    按加载期生成的计划提取参数，然后以关键字参数调用原函数。handler 返回后，结束所有
+    ``yield`` 依赖（执行清理代码）。
 
     如果原函数的签名不需要任何绑定（第一个参数已经命名为 ``req``，且只有一个参数），
     直接返回原函数。
     """
+    wrapper = _compile_callable(fn, "handler")
+    # 只有存在 yield 依赖时才需要清理；否则直接返回，保持"只有 req 时不包装"的优化与幂等性。
+    if not _has_generator_dependency(getattr(wrapper, "__pyrox_steps__", ())):
+        return wrapper
+
+    # 清理在包装层返回前执行：引擎拿到返回值时清理已完成，资源不会泄漏到下一次请求。
+    original_wrapper = wrapper
+
+    async def wrapper_with_cleanup(req):  # noqa: ANN001 - 引擎按位置传入
+        try:
+            return await original_wrapper(req)
+        finally:
+            context = _request_context()
+            if context.get("__dep_cleanup__"):
+                await _run_cleanup(context)
+
+    wrapper_with_cleanup.__name__ = original_wrapper.__name__
+    wrapper_with_cleanup.__qualname__ = original_wrapper.__qualname__
+    wrapper_with_cleanup.__doc__ = original_wrapper.__doc__
+    wrapper_with_cleanup.__pyrox_original__ = getattr(original_wrapper, "__pyrox_original__", fn)
+    wrapper_with_cleanup.__pyrox_steps__ = getattr(original_wrapper, "__pyrox_steps__", ())
+    return wrapper_with_cleanup
+
+
+def _has_generator_dependency(steps: tuple) -> bool:
+    """steps 中是否有生成器依赖（递归检查嵌套依赖）。"""
+    for _, extract in steps:
+        gen = getattr(extract, "__pyrox_generator__", False)
+        if gen:
+            return True
+    return False
+
+
+def _compile_callable(fn: types.FunctionType, role: str) -> types.FunctionType:
+    """编译一个可调用对象的签名：handler 与依赖共用。
+
+    返回的包装函数 ``async (req) -> result``，按加载期生成的计划提取参数并以关键字参数调用
+    ``fn``。``role`` 只用于错误信息（"handler" / "dependency"）。
+    """
     if not callable(fn):
-        raise SignatureError(f"handler is not callable: {fn!r}")
+        raise SignatureError(f"{role} is not callable: {fn!r}")
     fn_name = getattr(fn, "__name__", repr(fn))
 
     try:
@@ -492,7 +584,7 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
     for param in parameters:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             raise SignatureError(
-                f"handler {fn_name!r} must not declare *args or **kwargs: "
+                f"{role} {fn_name!r} must not declare *args or **kwargs: "
                 f"parameter {param.name!r} cannot be bound from the request"
             )
 
@@ -511,10 +603,11 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
     if not parameters:
         # 无参数的 handler 也需要包装：引擎总会传入一个参数，由包装函数接收后不传给它。
         parameters = []
-    else:
+    elif role == "handler":
+        # 旧式 ctx 写法只对 handler 生效；依赖的第一个参数按通用规则编译。
         first = parameters[0]
         first_annotation = _resolve_annotations(fn).get(first.name)
-        if first.name != "req" and first_annotation is dict:
+        if first.name != "req" and (first_annotation is dict or typing.get_origin(first_annotation) is dict):
             return fn
 
     annotations = _resolve_annotations(fn)
@@ -555,7 +648,8 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
     if not steps:
         # 无参数 handler：仍需包装，以吞掉引擎传入的 req。
         async def wrapper(req):  # noqa: ANN001 - 引擎按位置传入
-            return await original()
+            result = original()
+            return await result if hasattr(result, "__await__") else result
     else:
         response_param = next((n for n, _ in steps if n in annotations and _is_response(annotations.get(n))), None)
 
@@ -566,11 +660,13 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
                 value = await extract(req, context)
                 if step_name not in ("__body__", "__form__"):
                     kwargs[step_name] = value
-            result = await original(**kwargs)
+            result = original(**kwargs)
+            if hasattr(result, "__await__"):  # 协程或 Future；同步 handler 直接返回
+                result = await result
             return _merge_response(result, kwargs.get(response_param)) if response_param else result
 
     wrapper.__name__ = fn_name
-    wrapper.__qualname__ = f"pyrox_handler({getattr(fn, '__qualname__', fn_name)})"
+    wrapper.__qualname__ = f"pyrox_{role}({getattr(fn, '__qualname__', fn_name)})"
     wrapper.__doc__ = getattr(fn, "__doc__", None)
     # 不设置 __wrapped__：inspect.signature 会跟随它而显示原函数的签名，掩盖包装函数
     # 实际的 ``(req)`` 形状。原函数通过 __pyrox_original__ 访问。
@@ -580,15 +676,23 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
 
 
 
+# 没有引擎（纯 Python 测试、脚本）时的兜底上下文：按 asyncio 任务隔离，保证并发请求互不串扰。
+_FALLBACK_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("pyrox_fallback_context", default=None)
+
+
 def _request_context() -> dict[str, Any]:
-    """引擎为当前请求写入 ``pyrox_host.REQUEST_CONTEXT`` 的字典；宿主模块不存在时为空。"""
+    """引擎为当前请求写入 ``pyrox_host.REQUEST_CONTEXT`` 的字典；宿主模块不存在时用模块级兜底。"""
     try:
         host = importlib.import_module("pyrox_host")
     except ImportError:
-        return {}
-    var = getattr(host, "REQUEST_CONTEXT", None)
+        host = None
+    var = getattr(host, "REQUEST_CONTEXT", None) if host else None
     if var is None:
-        return {}
+        ctx = _FALLBACK_CONTEXT.get()
+        if ctx is None:
+            ctx = {}
+            _FALLBACK_CONTEXT.set(ctx)
+        return ctx
     try:
         value = var.get()
     except LookupError:

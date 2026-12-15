@@ -28,26 +28,31 @@ _TRACE_ID_LEN = 32
 
 
 class DependsMarker(Generic[T_co]):
-    """参数默认值：声明该参数由 ``extractor(req, context)`` 提供。
+    """声明该参数由 ``extractor`` 提供。
 
-    ``extractor`` 可以是同步函数，也可以是 async 函数（返回 awaitable），框架都会等待。
-    泛型参数是提取到的值的类型，让类型检查器知道 ``user = require_user()`` 中 ``user`` 的类型：
-    写法是 ``user: User = require_user()`` 或 ``user: User = Depends(extract_user)``。
+    ``extractor`` 的签名与 handler 用同一套规则编译：参数可以是 ``Request``、参数标记
+    （``Annotated[str, Header()]``）、请求体模型，或者其他依赖（``Annotated[Session, Depends(get_db)]``），
+    因此依赖可以嵌套。也接受生成器函数（``yield`` 一次）：``yield`` 之前的代码在请求开始时执行，
+    之后的清理代码在响应发出后执行。
+
+    ``use_cache=True``（默认）时，同一请求中相同 ``extractor`` 只执行一次，结果共享给所有
+    引用它的参数；``use_cache=False`` 时每次引用都重新执行。
     """
 
-    __slots__ = ("extractor",)
+    __slots__ = ("extractor", "use_cache")
 
-    def __init__(self, extractor: Extractor) -> None:
+    def __init__(self, extractor: Extractor, *, use_cache: bool = True) -> None:
         self.extractor = extractor
+        self.use_cache = use_cache
 
     def __repr__(self) -> str:
         name = getattr(self.extractor, "__name__", repr(self.extractor))
         return f"DependsMarker({name})"
 
 
-def Depends(extractor: Extractor) -> DependsMarker[Any]:  # noqa: N802 - 对齐 FastAPI 的命名
+def Depends(extractor: Extractor, *, use_cache: bool = True) -> DependsMarker[Any]:  # noqa: N802 - 对齐 FastAPI 的命名
     """声明依赖：``user: Annotated[User, Depends(get_user)]``。"""
-    return DependsMarker(extractor)
+    return DependsMarker(extractor, use_cache=use_cache)
 
 
 # 旧名，保留兼容。

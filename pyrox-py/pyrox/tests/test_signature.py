@@ -9,6 +9,8 @@ from __future__ import annotations
 from typing import Annotated
 
 import asyncio
+from typing import Any  # noqa: E402
+from collections.abc import AsyncIterator  # noqa: E402
 import inspect
 import json
 
@@ -479,7 +481,8 @@ def test_depends_receives_req_and_context(engine_context):
     wrapped = compile_handler(handler)
     assert run(wrapped(FakeRequest())) == TRACEPARENT
     assert seen["path"] == "/tenants/42/quota"
-    assert seen["context"] == {"traceparent": TRACEPARENT}
+    assert seen["context"]["traceparent"] == TRACEPARENT
+    assert set(seen["context"]) <= {"traceparent", "__pyrox_dep_cache__"}  # 缓存是框架内部状态
 
 
 def test_depends_supports_async_extractor(engine_context):
@@ -1021,3 +1024,123 @@ def test_file_and_form_share_multipart_parse():
     req = FakeRequest(body=body)
     req.content_type = "multipart/form-data; boundary=x"
     assert run(wrapped(req)) == {"filename": "a.png", "size": 3, "note": "hello"}
+
+
+# ---------------------------------------------------------------------------
+# 依赖注入系统：嵌套、参数标记、缓存、yield 清理
+# ---------------------------------------------------------------------------
+
+from typing import Annotated as _Annotated2  # noqa: E402
+
+from pyrox._depends import Depends as _Depends  # noqa: E402
+from pyrox.http import Header as _Header2  # noqa: E402
+from pyrox.http import Query as _Query2  # noqa: E402
+from pyrox.http import Request as _Request2  # noqa: E402
+
+_calls: list[str] = []
+
+
+async def _get_token(token: _Annotated2[str | None, _Header2(alias="X-Token")] = None) -> str | None:
+    """依赖使用参数标记：与 handler 同一套规则。"""
+    _calls.append("get_token")
+    return token
+
+
+async def _get_user(token: _Annotated2[str | None, _Depends(_get_token)] = None, page: _Annotated2[int, _Query2(ge=1)] = 1) -> dict:
+    """嵌套依赖：依赖声明自己的依赖，也用参数标记。"""
+    _calls.append("get_user")
+    return {"token": token, "page": page}
+
+
+async def _nested_handler(user: _Annotated2[dict, _Depends(_get_user)], again: _Annotated2[dict, _Depends(_get_user)]) -> dict:
+    return {"user": user, "same": user is again}
+
+
+def test_nested_dependency_with_param_markers():
+    """依赖可以声明自己的依赖并使用参数标记；同一依赖在同一请求中只执行一次，结果共享。"""
+    from pyrox._signature import compile_handler
+
+    _calls.clear()
+    wrapped = compile_handler(_nested_handler)
+    req = FakeRequest(headers={"x-token": "t1"}, query={"page": "3"})
+    result = run(wrapped(req))
+    assert result == {"user": {"token": "t1", "page": 3}, "same": True}
+    assert _calls == ["get_token", "get_user"]  # 第二次引用走缓存
+
+
+_counter = {"n": 0}
+
+
+async def _uncached() -> int:
+    _counter["n"] += 1
+    return _counter["n"]
+
+
+async def _uncached_handler(a: _Annotated2[int, _Depends(_uncached, use_cache=False)], b: _Annotated2[int, _Depends(_uncached, use_cache=False)]) -> dict:
+    return {"a": a, "b": b}
+
+
+def test_use_cache_false_reruns_dependency():
+    """use_cache=False 时每次引用都重新执行。"""
+    from pyrox._signature import compile_handler
+
+    _counter["n"] = 0
+    assert run(compile_handler(_uncached_handler)(FakeRequest())) == {"a": 1, "b": 2}
+
+
+_events: list[str] = []
+
+
+async def _get_db() -> AsyncIterator[dict]:
+    """yield 依赖：yield 之前在请求开始时执行，之后的清理在响应前执行。"""
+    _events.append("open")
+    try:
+        yield {"conn": "db"}
+    finally:
+        _events.append("close")
+
+
+async def _db_handler(db: _Annotated2[dict, _Depends(_get_db)]) -> dict:
+    _events.append("handle")
+    return {"db": db["conn"]}
+
+
+def test_yield_dependency_cleans_up():
+    """生成器依赖在 handler 返回后执行清理，即使 handler 抛异常。"""
+    from pyrox._signature import compile_handler
+
+    _events.clear()
+    assert run(compile_handler(_db_handler)(FakeRequest())) == {"db": "db"}
+    assert _events == ["open", "handle", "close"]
+
+    _events.clear()
+
+    async def failing(db: _Annotated2[dict, _Depends(_get_db)]) -> dict:
+        _events.append("fail")
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        run(compile_handler(failing)(FakeRequest()))
+    assert _events == ["open", "fail", "close"]  # 异常时也清理
+
+
+async def _ctx_dependency(req: _Request2, context: dict) -> dict:
+    """依赖仍可用 (req, context) 旧签名：req 注入，context 注入。"""
+    context.setdefault("state", {})["from_dep"] = True
+    return {"path": req.path}
+
+
+async def _ctx_handler(x: _Annotated2[dict, _Depends(_ctx_dependency)], state: _Annotated2[Any, _Depends(_state_dep)]) -> dict:
+    return {"x": x, "state": state}
+
+
+async def _state_dep(context: dict[str, Any]) -> dict:
+    return context.get("state", {})
+
+
+def test_dependency_can_inject_request_and_context():
+    """依赖的 req: Request 与 context: dict 参数按旧约定注入，ctx["state"] 在依赖与 handler 间共享。"""
+    from pyrox._signature import compile_handler
+
+    result = run(compile_handler(_ctx_handler)(FakeRequest()))
+    assert result == {"x": {"path": "/tenants/42/quota"}, "state": {"from_dep": True}}
