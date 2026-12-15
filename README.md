@@ -236,6 +236,31 @@ async def me(user: Annotated[dict, Depends(get_user)], db: Annotated[dict, Depen
 - **`yield` 依赖**：生成器函数，`yield` 之前是获取资源，之后是清理；handler 抛异常时也会清理。
 - **短路**：依赖中抛 `HTTPException` 直接结束请求，handler 不会执行。
 
+## 流式响应与文件
+
+响应头先发出，内容逐块发送（`Transfer-Encoding: chunked`），内存占用只有一块的大小：
+
+```python
+from collections.abc import AsyncIterator
+from pyrox.http import App, StreamingResponse, FileResponse
+
+app = App()
+
+@app.get("/events")
+async def events() -> StreamingResponse:
+    async def gen() -> AsyncIterator[bytes]:
+        for i in range(10):
+            await asyncio.sleep(0.5)
+            yield f"data: {i}\n\n".encode()      # text/event-stream
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+@app.get("/download/{name}")
+async def download(name: str) -> FileResponse:
+    return FileResponse(f"exports/{name}.csv")    # 按块读取，Content-Disposition: attachment
+```
+
+`StreamingResponse(content)` 接受同步或异步迭代器，产出 `bytes` / `str` / `memoryview`；迭代器耗尽或客户端断开时引擎调用 `aclose()` / `close()`，生成器的 `finally` 会执行。`FileResponse(path)` 按扩展名猜测 `media_type`，`filename=` 指定下载名。
+
 ## 后台任务
 
 响应发出之后才执行的任务，例如发邮件、写审计日志：

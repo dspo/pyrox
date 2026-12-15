@@ -293,7 +293,7 @@ def test_mount_appends_static_route():
     route = app.routes[0]
     assert isinstance(route, Route)
     assert route.name == "static"
-    assert route.paths == ["/static", "/static/*"]
+    assert route.paths == ["/static/*"]  # prefix/ 由引擎在注册时补上
     assert route.upstream.kind == "static" and route.upstream.directory == "static"
     assert route.methods == []
 
@@ -301,7 +301,7 @@ def test_mount_prefix_without_trailing_slash():
     """prefix 末尾的 ``/`` 被去掉，不会生成 ``//static`` 之类的路径。"""
     app = App()
     app.mount("/static/", StaticFiles(directory="static"))
-    assert app.routes[0].paths == ["/static", "/static/*"]
+    assert app.routes[0].paths == ["/static/*"]
     assert app.routes[0].name is None
 
 def test_mount_url_for():
@@ -328,7 +328,7 @@ def test_mounted_route_is_resolved_and_serializable():
     route = cfg.routes[0]
     assert route.service is not None and route.service.targets[0].upstream.kind == "static"
     dumped = route.model_dump()
-    assert dumped["paths"] == ["/static", "/static/*"] and dumped["name"] == "static"
+    assert dumped["paths"] == ["/static/*"] and dumped["name"] == "static"
     assert dumped["service"]["targets"][0]["upstream"]["directory"] == "static"
 
 def test_mount_merges_with_include():
@@ -337,7 +337,7 @@ def test_mount_merges_with_include():
     router.mount("/static", StaticFiles(directory="static"), name="static")
     app = App()
     app.include(router, prefix="/v1")
-    assert app.routes[0].paths == ["/v1/static", "/v1/static/*"]
+    assert app.routes[0].paths == ["/v1/static/*"]
     assert app.routes[0].upstream.kind == "static"
 
 def test_mount_rejects_non_static_app():
@@ -361,7 +361,7 @@ def test_mount_registers_prefix_and_wildcard():
     """
     app = App()
     app.mount("/static", StaticFiles(directory="static"))
-    assert app.routes[0].paths == ["/static", "/static/*"]
+    assert app.routes[0].paths == ["/static/*"]
 
 def test_mount_order_preserved():
     """mount 与普通路由按注册顺序排列。"""
@@ -376,4 +376,4 @@ def test_mount_order_preserved():
     async def late(): ...
 
     assert [r.name for r in app.routes] == [None, "static", None]
-    assert [r.paths[0] for r in app.routes] == ["/api", "/static", "/late"]
+    assert [r.paths[0] for r in app.routes] == ["/api", "/static/*", "/late"]

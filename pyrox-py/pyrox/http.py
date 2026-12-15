@@ -20,7 +20,8 @@ import logging
 import os
 import re
 import time
-from collections.abc import Sequence
+import pathlib
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Generic, Literal, TypeVar
 
@@ -66,7 +67,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     # 请求与响应
-    "Request", "Headers", "Response", "JSONResponse", "RedirectResponse", "HTMLResponse", "PlainTextResponse", "StreamingResponse",
+    "Request", "Headers", "Response", "JSONResponse", "RedirectResponse", "HTMLResponse", "PlainTextResponse", "StreamingResponse", "FileResponse",
     # 路由
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
@@ -254,19 +255,14 @@ def _chunk_bytes(chunk: Any) -> bytes:
 
 
 class StreamingResponse(Response):
-    """流式响应：``content`` 是同步或异步迭代器，逐块产出 ``bytes`` 或 ``str``。
+    """流式响应：``content`` 是同步或异步迭代器，逐块产出 ``bytes`` / ``str`` / ``memoryview``。
 
-    .. note::
-        **简化版**：引擎目前没有流式响应体，拿到本对象时先把迭代器**全部读完**再一次性发送，
-        内存占用等于全部内容之和，不减少首字节延迟。引擎在调用 ``to_http()`` 之前会等待
-        ``__pyrox_stream__``（它在协程里消费迭代器，同步与异步迭代器都可以）；真正的流式
-        （边产出边发送，适用于 ``text/event-stream``）是后续工作，见 RFC 待办。
-        ``media_type`` 缺省时不设置 ``Content-Type``，与 FastAPI 一致。
-
-        类名含 ``Response``，引擎按与 ``Response`` 相同的方式识别它。
+    引擎不等待内容读完：响应头先发出，之后每从迭代器拉到一块就立即发送（``Transfer-Encoding: chunked``）。
+    内存占用是一块的大小，适用于 ``text/event-stream``、大文件、导出。迭代器耗尽或连接断开时，
+    引擎调用 ``aclose()`` / ``close()``，生成器的 ``finally`` 会执行。``media_type`` 缺省时不设置
+    ``Content-Type``，与 FastAPI 一致。
     """
 
-    # 标志位：便于引擎或其他调用方识别这是流式响应（引擎实际按 __pyrox_stream__ 方法识别）。
     streaming: Literal[True] = True
     # 原始迭代器，不参与序列化。
     _iterator: Any = PrivateAttr(default=None)
@@ -280,33 +276,77 @@ class StreamingResponse(Response):
         """构造时传入的迭代器。"""
         return self._iterator
 
-    async def __pyrox_stream__(self) -> None:
-        """引擎调用：在协程里把迭代器读完，结果写入 ``body``。"""
-        chunks: list[bytes] = []
+    def __pyrox_stream_parts__(self) -> tuple[int, list[tuple[str, str]], Any]:
+        """引擎协议：返回 ``(status_code, headers, iterator)``，引擎逐块拉取 iterator。"""
+        headers: list[tuple[str, str]] = list(self.headers.items())
+        if self.media_type and "Content-Type" not in self.headers:
+            headers.append(("Content-Type", self.media_type))
+        return self.status_code, headers, self._iterator
+
+    def to_http(self) -> tuple[int, list[tuple[str, str]], bytes]:
+        """一次性读取全部内容（用于测试或非引擎场景）。异步迭代器必须在协程中消费，这里会抛出。"""
         if hasattr(self._iterator, "__anext__"):
-            async for chunk in self._iterator:
-                chunks.append(_chunk_bytes(chunk))
-        else:
-            for chunk in self._iterator:
-                chunks.append(_chunk_bytes(chunk))
-        self.body = b"".join(chunks)
-
-    def to_http(self) -> tuple[int, dict[str, str], bytes]:
-        """转换为引擎可读取的 ``(status_code, headers, body_bytes)``。
-
-        迭代器尚未被引擎消费时，同步迭代器在这里直接读完；异步迭代器必须在协程里消费，
-        由引擎通过 ``__pyrox_stream__`` 完成，直接调用本方法会抛出 ``RuntimeError``。
-        """
-        if self.body is None:
-            if hasattr(self._iterator, "__anext__"):
-                raise RuntimeError("StreamingResponse 的异步迭代器必须在协程中消费：请把它作为 handler 的返回值交给引擎")
-            self.body = b"".join(_chunk_bytes(chunk) for chunk in self._iterator)
-        return Response.to_http(self)
+            raise RuntimeError("异步迭代器只能由引擎流式消费：请把 StreamingResponse 作为 handler 的返回值")
+        body = b"".join(_chunk_bytes(chunk) for chunk in self._iterator)
+        return self.status_code, list(self.headers.items()), body
 
 
+class FileResponse(Response):
+    """以流式方式发送文件：按块读取，不把整个文件放进内存。
+
+    ``media_type`` 缺省时按扩展名猜测（与 ``mimetypes`` 的常见类型一致）；``filename`` 给出时
+    加 ``Content-Disposition: attachment``，浏览器会下载而不是显示。
+    """
+
+    streaming: Literal[True] = True
+    _path: pathlib.PurePath = PrivateAttr()
+    _filename: str | None = PrivateAttr(default=None)
+    _chunk_size: int = PrivateAttr(default=64 * 1024)
+
+    def __init__(self, path: str | pathlib.PurePath, status_code: int = 200, headers: Mapping[str, str] | None = None, media_type: str | None = None, *, filename: str | None = None, chunk_size: int = 64 * 1024) -> None:
+        super().__init__(status_code=status_code, headers=dict(headers or {}), media_type=media_type or _guess_media_type(str(path)))
+        self._path = pathlib.Path(path)
+        self._filename = filename
+        self._chunk_size = chunk_size
+
+    @property
+    def path(self) -> pathlib.PurePath:
+        return self._path
+
+    def _chunks(self) -> Iterator[bytes]:
+        with self._path.open("rb") as f:
+            while chunk := f.read(self._chunk_size):
+                yield chunk
+
+    def __pyrox_stream_parts__(self) -> tuple[int, list[tuple[str, str]], Iterator[bytes]]:
+        headers: list[tuple[str, str]] = list(self.headers.items())
+        if self.media_type and "Content-Type" not in self.headers:
+            headers.append(("Content-Type", self.media_type))
+        filename = self._filename if self._filename is not None else self._path.name
+        if filename and "Content-Disposition" not in self.headers:
+            headers.append(("Content-Disposition", f'attachment; filename="{filename}"'))
+        if not self._path.is_file():
+            raise FileNotFoundError(str(self._path))
+        headers.append(("Content-Length", str(self._path.stat().st_size)))
+        return self.status_code, headers, self._chunks()
+
+    def to_http(self) -> tuple[int, list[tuple[str, str]], bytes]:
+        return self.status_code, list(self.headers.items()), self._path.read_bytes()
 
 
+_MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".svg": "image/svg+xml",
+    ".webp": "image/webp", ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8", ".csv": "text/csv; charset=utf-8", ".pdf": "application/pdf",
+    ".xml": "application/xml", ".zip": "application/zip", ".gz": "application/gzip", ".mp4": "video/mp4",
+    ".mp3": "audio/mpeg", ".wasm": "application/wasm",
+}
 
+
+def _guess_media_type(path: str) -> str:
+    return _MEDIA_TYPES.get(pathlib.Path(path).suffix.lower(), "application/octet-stream")
 
 
 class Filter(BaseModel):
@@ -1380,15 +1420,16 @@ class App:
             app.mount("/static", StaticFiles(directory="static"), name="static")
             app.url_for("static", path="css/app.css")   # "/static/css/app.css"
 
-        生成一条 ``Route`` 追加到 ``routes``：路径同时注册 ``prefix`` 本身与 ``prefix + "/*"``
-        （``/static`` 返回目录的 ``index.html``），Upstream 是 ``Upstream.static(directory, strip_path=prefix)``：
-        请求路径去掉前缀后对应目录中的文件。``directory`` 相对配置文件目录解析，与 ``Upstream.static``
-        一致。目前只支持挂载 :class:`StaticFiles`，其他对象抛 ``TypeError``。
+        生成一条 ``Route`` 追加到 ``routes``：路径是 ``prefix + "/*"``，引擎在注册时同时补上
+        ``prefix/``（``/static/`` 返回目录的 ``index.html``）。Upstream 是
+        ``Upstream.static(directory, strip_path=prefix)``：请求路径去掉前缀后对应目录中的文件。
+        ``directory`` 相对配置文件目录解析，与 ``Upstream.static`` 一致。
+        目前只支持挂载 :class:`StaticFiles`，其他对象抛 ``TypeError``。
         """
         if not isinstance(app, StaticFiles):
             raise TypeError(f"mount 目前只支持 StaticFiles，得到 {type(app).__name__}")
         prefix = "/" + prefix.strip("/")
-        route = Route(paths=[prefix, prefix + "/*"], upstream=Upstream.static(app.directory, strip_path=prefix), name=name)
+        route = Route(path=prefix + "/*", upstream=Upstream.static(app.directory, strip_path=prefix), name=name)
         self._routes.append(route)
         return route
 

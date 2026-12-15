@@ -176,6 +176,12 @@ impl PyCallable {
         self.await_with_context_dict(coro, context).await
     }
 
+    /// 构造本次调用专用的任务上下文（含请求上下文字典），供调用方在其中多次执行 Python 协程，
+    /// 例如流式响应逐块拉取迭代器。
+    pub fn locals_with_context_dict<'py>(&self, py: Python<'py>, context: &Bound<'py, PyDict>) -> PyResult<TaskLocals> {
+        locals_with_dict(py, &self.locals, context)
+    }
+
     /// 等待一个已经创建的协程对象，使用与 handler 相同的任务上下文与请求上下文字典。
     /// 用于 handler 返回之后引擎还需要再执行一段 Python 协程的场景，例如消费流式响应的迭代器。
     pub async fn await_with_context_dict(&self, coro: Py<PyAny>, context: Py<PyDict>) -> Result<Py<PyAny>, PyErr> {

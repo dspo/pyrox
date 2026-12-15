@@ -52,61 +52,99 @@ def test_class_names_identifiable_by_engine():
 # ---------------------------------------------------------------------------
 
 
-def test_streaming_sync_iterator_is_drained_in_to_http():
-    """同步迭代器：to_http() 直接读完，产出 bytes 与 str 都可以。"""
-    resp = StreamingResponse(iter([b"a", "b", "c"]), media_type="text/plain")
-    assert resp.to_http() == (200, {"Content-Type": "text/plain"}, b"abc")
+def test_streaming_parts_expose_iterator_to_engine():
+    """__pyrox_stream_parts__ 返回 (status, headers, iterator)：引擎逐块拉取，不等待读完。"""
+    from pyrox.http import StreamingResponse
+
+    chunks = [b"a", b"b"]
+    resp = StreamingResponse(iter(chunks), media_type="text/plain")
+    status, headers, iterator = resp.__pyrox_stream_parts__()
+    assert status == 200
+    assert ("Content-Type", "text/plain") in headers
+    assert next(iterator) == b"a"  # 迭代器原样交给引擎，尚未消费
 
 
-def test_streaming_sync_generator():
-    def chunks():
+def test_streaming_sync_to_http_reads_all():
+    """非引擎场景（测试）可用 to_http 一次性读完同步迭代器。"""
+    from pyrox.http import StreamingResponse
+
+    def gen():
         yield "line1\n"
         yield "line2\n"
 
-    resp = StreamingResponse(chunks(), headers={"Cache-Control": "no-store"})
-    assert resp.to_http() == (200, {"Cache-Control": "no-store"}, b"line1\nline2\n")
+    resp = StreamingResponse(gen(), headers={"Cache-Control": "no-store"})
+    assert resp.to_http() == (200, [("Cache-Control", "no-store")], b"line1\nline2\n")
 
 
 def test_streaming_without_media_type_has_no_content_type():
-    """media_type 缺省时不设置 Content-Type，与 FastAPI 一致。"""
-    assert StreamingResponse(iter([b"x"])).to_http()[1] == {}
+    from pyrox.http import StreamingResponse
+
+    _, headers, _ = StreamingResponse(iter([b"x"])).__pyrox_stream_parts__()
+    assert all(k.lower() != "content-type" for k, _ in headers)
 
 
-def test_streaming_async_iterator_requires_engine_to_drain():
-    """异步迭代器不能在同步的 to_http() 里消费：直接调用抛 RuntimeError，等待 __pyrox_stream__ 后可读。"""
+def test_streaming_async_to_http_requires_engine():
+    """异步迭代器只能在协程中消费：to_http 抛 RuntimeError，引擎走 __pyrox_stream_parts__。"""
+    from pyrox.http import StreamingResponse
 
     async def gen():
-        yield "x"
-        yield b"y"
+        yield b"x"
 
-    resp = StreamingResponse(gen(), status_code=200, headers={"X-Trace": "t"})
-    with pytest.raises(RuntimeError, match="异步迭代器"):
+    resp = StreamingResponse(gen())
+    with pytest.raises(RuntimeError):
         resp.to_http()
-    run(resp.__pyrox_stream__())
-    assert resp.to_http() == (200, {"X-Trace": "t"}, b"xy")
-
-
-def test_streaming_engine_drain_also_accepts_sync_iterator():
-    """引擎调用 __pyrox_stream__ 时不区分迭代器类型：同步迭代器同样被读完。"""
-    resp = StreamingResponse(iter(["a", "b"]))
-    run(resp.__pyrox_stream__())
-    assert resp.to_http() == (200, {}, b"ab")
+    _, _, iterator = resp.__pyrox_stream_parts__()
+    assert hasattr(iterator, "__anext__")
 
 
 def test_streaming_is_empty_when_iterator_is_empty():
-    resp = StreamingResponse(iter([]))
-    assert resp.to_http() == (200, {}, b"")
+    from pyrox.http import StreamingResponse
+
+    assert StreamingResponse(iter([])).to_http() == (200, [], b"")
 
 
 def test_streaming_rejects_non_bytes_chunks():
-    with pytest.raises(TypeError, match="bytes 或 str"):
-        StreamingResponse(iter([1, 2])).to_http()
+    """产出的块必须是 bytes / str / memoryview：引擎按类型转换，其他类型在 Rust 侧报错。"""
+    from pyrox.http import StreamingResponse
+
+    with pytest.raises(TypeError):
+        StreamingResponse(iter([123])).to_http()
 
 
 def test_streaming_flags():
-    """``streaming`` 标志位为 True；``content`` 是构造时传入的迭代器。"""
-    it = iter([b"x"])
-    resp = StreamingResponse(it)
-    assert resp.streaming is True
-    assert resp.content is it
-    assert isinstance(resp, Response)
+    from pyrox.http import StreamingResponse
+
+    assert StreamingResponse(iter([])).streaming is True
+
+
+def test_file_response_parts(tmp_path):
+    """FileResponse 按块读取，带 Content-Length 与 Content-Disposition；media_type 按扩展名猜测。"""
+    from pyrox.http import FileResponse
+
+    path = tmp_path / "report.csv"
+    path.write_bytes(b"a,b\n1,2\n")
+    resp = FileResponse(path, chunk_size=3)
+    status, headers, iterator = resp.__pyrox_stream_parts__()
+    assert status == 200
+    assert ("Content-Type", "text/csv; charset=utf-8") in headers
+    assert ("Content-Disposition", 'attachment; filename="report.csv"') in headers
+    assert ("Content-Length", str(path.stat().st_size)) in headers
+    assert b"".join(iterator) == b"a,b\n1,2\n"  # 分块读，每块 ≤ 3 字节
+
+
+def test_file_response_explicit_media_type_and_filename(tmp_path):
+    from pyrox.http import FileResponse
+
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"x")
+    resp = FileResponse(path, media_type="application/x-custom", filename="download.bin")
+    _, headers, _ = resp.__pyrox_stream_parts__()
+    assert ("Content-Type", "application/x-custom") in headers
+    assert ("Content-Disposition", 'attachment; filename="download.bin"') in headers
+
+
+def test_file_response_missing_file():
+    from pyrox.http import FileResponse
+
+    with pytest.raises(FileNotFoundError):
+        FileResponse("/nonexistent/file.txt").__pyrox_stream_parts__()

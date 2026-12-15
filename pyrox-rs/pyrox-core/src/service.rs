@@ -260,10 +260,11 @@ impl PyroxService {
             Ok(o) => o,
             Err(e) => return parameter_error_response(&e),
         };
-        // 流式响应：引擎尚未支持真正的流式响应体，先在协程里把迭代器读完（同步与异步迭代器都可以），
-        // 再按普通 Response 发送。对象没有 __pyrox_stream__ 时什么都不做。
-        if let Err(e) = drain_stream(&local.handler, &obj, &ctx_state).await {
-            return parameter_error_response(&e);
+        // 流式响应：handler 返回带 __pyrox_stream_parts__ 的对象时，构造逐块拉取的响应体，不等待读完。
+        match Python::attach(|py| stream_parts(py, &obj)) {
+            Ok(Some(parts)) => return self.streamed_response(&local.handler, parts, ctx_state).await,
+            Ok(None) => {}
+            Err(e) => return parameter_error_response(&e),
         }
         // 约定：handler 返回 Response 对象时按其内容构造响应；返回字典时序列化为 JSON。
         let custom = Python::attach(|py| -> PyResult<Option<(i64, Vec<(String, String)>, Vec<u8>)>> {
@@ -341,21 +342,168 @@ fn parameter_error_response(err: &PyErr) -> Response<Body> {
     }
 }
 
-/// 流式响应（``pyrox.http.StreamingResponse``）：对象带有 ``__pyrox_stream__`` 协程方法时，
-/// 在与 handler 相同的任务上下文里等待它把迭代器读完；之后 ``to_http()`` 与普通 Response 一样。
-/// 真正的流式响应体（边产出边发送）留待后续实现。
-async fn drain_stream(callable: &pyrox_rt::PyCallable, obj: &Py<PyAny>, ctx_state: &Py<PyDict>) -> Result<(), PyErr> {
+/// 流式响应的三个部分：``__pyrox_stream_parts__()`` 返回 ``(status_code, headers, iterator)``。
+/// ``headers`` 是 ``[(name, value), ...]``；``iterator`` 是同步或异步迭代器，产出 ``bytes`` / ``str`` / ``memoryview``。
+struct StreamParts {
+    status: u16,
+    headers: Vec<(String, String)>,
+    iterator: Py<PyAny>,
+}
+
+fn stream_parts(py: Python<'_>, obj: &Py<PyAny>) -> PyResult<Option<StreamParts>> {
+    let bound = obj.bind(py);
+    if !bound.hasattr("__pyrox_stream_parts__")? {
+        return Ok(None);
+    }
+    let parts = bound.call_method0("__pyrox_stream_parts__")?;
+    let status: i64 = parts.get_item(0)?.extract()?;
+    let headers: Vec<(String, String)> = parts
+        .get_item(1)?
+        .try_iter()?
+        .map(|pair| -> PyResult<(String, String)> {
+            let pair = pair?;
+            Ok((pair.get_item(0)?.extract()?, pair.get_item(1)?.extract()?))
+        })
+        .collect::<PyResult<_>>()?;
+    let iterator = parts.get_item(2)?.unbind();
+    Ok(Some(StreamParts { status: status as u16, headers, iterator }))
+}
+
+impl PyroxService {
+    /// 构造流式响应：响应体是一个逐块从 Python 迭代器拉取的 Stream，不把内容全部读入内存。
+    /// 每块拉取都在与 handler 相同的任务上下文与请求上下文中执行；流结束或被丢弃时关闭迭代器
+    /// （执行生成器的 ``finally``）。迭代器抛异常时中断响应（连接被重置）。
+    async fn streamed_response(&self, callable: &pyrox_rt::PyCallable, parts: StreamParts, ctx_state: Py<PyDict>) -> Response<Body> {
+        let mut builder = Response::builder().status(parts.status);
+        for (k, v) in &parts.headers {
+            if let (Ok(name), Ok(val)) = (k.parse::<hyper::http::HeaderName>(), v.parse::<HeaderValue>()) {
+                builder = builder.header(name, val);
+            }
+        }
+        // 没有 Content-Length 时 hyper 自动用 chunked。
+        let locals = Python::attach(|py| -> PyResult<pyo3_async_runtimes::TaskLocals> {
+            let per_call = callable.locals_with_context_dict(py, ctx_state.bind(py))?;
+            Ok(per_call)
+        });
+        let locals = match locals {
+            Ok(l) => Arc::new(l),
+            Err(e) => return parameter_error_response(&e),
+        };
+        let stream = chunk_stream(parts.iterator, locals);
+        builder.body(Body::from_stream(stream)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "无效的响应头"))
+    }
+}
+
+/// 迭代器的当前状态：正在产出，或已结束。
+enum ChunkState {
+    Open,
+    Done,
+}
+
+/// 把 Python 迭代器变成字节块流。同步迭代器用 ``next()``，异步迭代器用 ``__anext__()``。
+fn chunk_stream(iterator: Py<PyAny>, locals: Arc<pyo3_async_runtimes::TaskLocals>) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    futures_util::stream::unfold(
+        (iterator, locals, ChunkState::Open),
+        |(iterator, locals, state)| async move {
+            if matches!(state, ChunkState::Done) {
+                return None;
+            }
+            match pull_chunk(&iterator, locals.clone()).await {
+                Ok(Some(bytes)) => Some((Ok(bytes), (iterator, locals, ChunkState::Open))),
+                Ok(None) => {
+                    let _ = close_iterator(&iterator, locals.clone()).await;
+                    None
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "流式响应的迭代器抛出异常");
+                    let _ = close_iterator(&iterator, locals.clone()).await;
+                    Some((Err(std::io::Error::other(e)), (iterator, locals, ChunkState::Done)))
+                }
+            }
+        },
+    )
+}
+
+/// 拉取一块：返回 ``Ok(Some(bytes))``；耗尽时 ``Ok(None)``。
+async fn pull_chunk(iterator: &Py<PyAny>, locals: Arc<pyo3_async_runtimes::TaskLocals>) -> Result<Option<bytes::Bytes>, String> {
+    let is_async = Python::attach(|py| iterator.bind(py).hasattr("__anext__")).unwrap_or(false);
+    if !is_async {
+        // 同步迭代器：用内置 next()，生成器对象没有 next 方法。
+        return Python::attach(|py| -> PyResult<Option<bytes::Bytes>> {
+            let next = py.import("builtins")?.getattr("next")?;
+            match next.call1((iterator.bind(py),)) {
+                Ok(v) => Ok(Some(to_bytes(&v)?)),
+                Err(e) if e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+        .map_err(|e| e.to_string());
+    }
+    // 异步迭代器：在任务上下文中 await __anext__()。
+    let coro = Python::attach(|py| -> PyResult<Py<PyAny>> { Ok(iterator.bind(py).call_method0("__anext__")?.unbind()) })
+        .map_err(|e| e.to_string())?;
+    let fut = pyo3_async_runtimes::tokio::scope((*locals).clone(), async move {
+        Python::attach(|py| -> PyResult<_> { Ok(pyo3_async_runtimes::into_future_with_locals(locals.as_ref(), coro.into_bound(py))?) })
+    })
+    .await;
+    match fut {
+        Ok(fut) => match fut.await {
+            Ok(v) => Python::attach(|py| -> PyResult<Option<bytes::Bytes>> { Ok(Some(to_bytes(v.bind(py))?)) }).map_err(|e| e.to_string()),
+            Err(e) => {
+                let stop = Python::attach(|py| e.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py));
+                if stop {
+                    Ok(None)
+                } else {
+                    Err(e.to_string())
+                }
+            }
+        },
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 关闭迭代器：异步迭代器调用 ``aclose()``，同步迭代器调用 ``close()``（存在时）。
+async fn close_iterator(iterator: &Py<PyAny>, locals: Arc<pyo3_async_runtimes::TaskLocals>) -> Result<(), String> {
     let coro = Python::attach(|py| -> PyResult<Option<Py<PyAny>>> {
-        let bound = obj.bind(py);
-        if !bound.hasattr("__pyrox_stream__")? {
+        let bound = iterator.bind(py);
+        let method = if bound.hasattr("__anext__")? { "aclose" } else { "close" };
+        if !bound.hasattr(method)? {
             return Ok(None);
         }
-        Ok(Some(bound.call_method0("__pyrox_stream__")?.unbind()))
-    })?;
-    match coro {
-        Some(coro) => callable.await_with_context_dict(coro, Python::attach(|py| ctx_state.clone_ref(py))).await.map(|_| ()),
-        None => Ok(()),
+        Ok(Some(bound.call_method0(method)?.unbind()))
+    })
+    .map_err(|e| e.to_string())?;
+    let Some(coro) = coro else { return Ok(()) };
+    let is_async = Python::attach(|py| coro.bind(py).hasattr("__await__")).unwrap_or(false);
+    if !is_async {
+        return Ok(());
     }
+    let fut = pyo3_async_runtimes::tokio::scope((*locals).clone(), async move {
+        Python::attach(|py| -> PyResult<_> { Ok(pyo3_async_runtimes::into_future_with_locals(locals.as_ref(), coro.into_bound(py))?) })
+    })
+    .await;
+    match fut {
+        Ok(fut) => fut.await.map(|_| ()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 把 Python 的 bytes / str / memoryview 转为 Bytes。
+fn to_bytes(value: &Bound<'_, PyAny>) -> PyResult<bytes::Bytes> {
+    if let Ok(b) = value.cast::<pyo3::types::PyBytes>() {
+        return Ok(bytes::Bytes::copy_from_slice(b.as_bytes()));
+    }
+    if let Ok(s) = value.cast::<pyo3::types::PyString>() {
+        return Ok(bytes::Bytes::from(s.to_str()?.to_owned()));
+    }
+    if let Ok(mv) = value.cast::<pyo3::types::PyMemoryView>() {
+        let data = mv.call_method0("tobytes")?;
+        return Ok(bytes::Bytes::copy_from_slice(data.cast::<pyo3::types::PyBytes>()?.as_bytes()));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "stream must yield bytes, str or memoryview, got {}",
+        value.get_type().name()?
+    )))
 }
 
 /// 读取 ``Response.to_http()`` 返回的响应头：``dict[str, str]``，或保留重复键的 ``[(name, value), ...]``
@@ -507,6 +655,7 @@ fn plain(status: StatusCode, msg: &str) -> Response<Body> {
 
 /// 提供静态文件：请求路径对应 ``dir`` 下的文件；以 ``/`` 结尾或命中目录时返回其中的 ``index.html``。
 /// 路径中的 ``..`` 会被拒绝，防止访问目录之外的内容。
+/// 挂载在前缀下时（``app.mount``）先去掉前缀：``/static/css/app.css`` -> ``directory/css/app.css``。
 async fn serve_static(dir: &crate::topology::StaticDir, path: &str) -> Response<Body> {
     let decoded = percent_decode(path);
     if decoded.split('/').any(|seg| seg == "..") {
@@ -649,9 +798,6 @@ async fn run_filter(
             if Python::attach(|py| obj.is_none(py)) {
                 None
             } else {
-                if let Err(e) = drain_stream(hook, &obj, ctx_state).await {
-                    return Some(parameter_error_response(&e));
-                }
                 Some(response_from_py(&obj))
             }
         }
@@ -791,10 +937,11 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
         let route = Arc::new(route.clone());
         for path in &route.paths {
             // Axum 0.8 的 {/*rest} 不匹配空路径：根通配 /* 需要同时注册 "/" 与 "/{*rest}"；
-            // 同理 /static/* 需要额外注册 "/static/"，尾斜杠形式才能到达挂载点（返回目录的 index.html）。
+            // 同理 /static/* 需要额外注册 "/static/" 与 "/static"（Axum 不做尾斜杠重定向），
+            // 两种形式都到达挂载点，返回目录的 index.html。
             let axum_paths: Vec<String> = match path.strip_suffix('*') {
                 Some(prefix) if prefix.trim_end_matches('/').is_empty() => vec!["/".to_string(), "/{*rest}".to_string()],
-                Some(prefix) => vec![Topology::axum_path(path), prefix.to_string()],
+                Some(prefix) => vec![Topology::axum_path(path), prefix.to_string(), prefix.trim_end_matches('/').to_string()],
                 None => vec![path.to_string()],
             };
             let methods: Vec<axum::http::Method> = route.methods.iter().cloned().collect();

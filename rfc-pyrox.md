@@ -232,7 +232,7 @@ handler 的参数获取有三种方式，按接口形态选择：签名绑定（
 
 请求头支持多值：`req.headers.get_list(name)` 返回同名头的全部值（按出现顺序，名称大小写不敏感），`req.headers.multi_items()` 返回全部 `(name, value)` 对；`req.headers.get(name)` 仍只取第一个值。参数标记 `Header()` 的注解为 `list[str]` 时取同名头的全部值，并把 `X-Forwarded-For: a, b` 这种在单个头里用逗号分隔的值拆开、去掉首尾空白（空片段丢弃），元素类型由注解转换、约束作用于元素个数；缺失时走默认值，必填时抛 `MissingParameter`。`Header()` 没有给 `alias` 时参数名中的下划线转为连字符（`x_forwarded_for` 读 `X-Forwarded-For`，与 FastAPI 的 `convert_underscores` 一致），`Header(convert_underscores=False)` 保留字面名称。
 
-响应的快捷方式除了 `JSONResponse`、`RedirectResponse`，还有 `HTMLResponse`（`text/html; charset=utf-8`）、`PlainTextResponse`（`text/plain; charset=utf-8`）与 `StreamingResponse`。`StreamingResponse(content)` 接受同步或异步迭代器，逐块产出 `bytes` 或 `str`。**目前是简化版**：引擎没有流式响应体，调用 handler 返回的对象上带有 `__pyrox_stream__` 时，引擎在与 handler 相同的任务上下文与请求上下文里等待它把迭代器读完，再按普通 `Response` 一次性发送；因此内存占用等于全部内容之和，也不减少首字节延迟。真正的流式响应体（边产出边发送）需要 Rust 侧支持分块响应，见 7.4 的待办。类上的 `streaming` 标志位为 `True`，供调用方识别。
+响应的快捷方式除了 `JSONResponse`、`RedirectResponse`，还有 `HTMLResponse`（`text/html; charset=utf-8`）、`PlainTextResponse`（`text/plain; charset=utf-8`）、`StreamingResponse` 与 `FileResponse`。后两者是流式的：handler 返回的对象带 `__pyrox_stream_parts__()`，返回 `(status_code, headers, iterator)`；引擎不等待内容读完，用 `Body::from_stream` 构造响应体，每块在与 handler 相同的任务上下文与请求上下文中从迭代器拉取（同步迭代器用 `next()`，异步用 `__anext__()`），拉到即发送（`Transfer-Encoding: chunked`）。迭代器耗尽或响应体被丢弃（客户端断开）时调用 `aclose()` / `close()`，生成器的 `finally` 会执行。内存占用是一块的大小，首字节延迟是产出第一块的时间。`StreamingResponse(content)` 接受同步或异步迭代器，产出 `bytes` / `str` / `memoryview`；`FileResponse(path)` 按 64KB 分块读取文件，按扩展名猜测 `media_type`，`filename=` 指定下载名。
 
 `Response.set_cookie(key, value="", max_age=None, expires=None, path="/", domain=None, secure=False, httponly=False, samesite="lax")` 与 `delete_cookie(key, ...)` 和 Starlette / FastAPI 同名同参：拼出 `Set-Cookie` 头，`samesite` 只接受 `lax` / `strict` / `none`（其他值抛 `ValueError`），`delete_cookie` 输出空值、`Max-Age=0` 与纪元起点的 `Expires`。同一个响应上多次调用会追加多条 `Set-Cookie`：`headers` 仍是 `dict[str, str]`（第一条放在里面，`res.headers["Set-Cookie"]` 可读），其余保存在私有属性里，`to_http()` 在有多条时输出 `list[tuple[str, str]]` 以保留重复键；引擎读取 `to_http()` 的响应头时同时接受 `dict` 与 `list[tuple]`。`JSONResponse(data, status_code=200, headers=None, media_type="application/json")` 的 `Content-Type` 默认是 `application/json`（不带 charset，与 FastAPI 一致），`application/problem+json` 这类厂商类型通过 `media_type` 传入；直接构造的 `Response(json_body=...)` 仍默认 `application/json; charset=utf-8`。
 
@@ -675,7 +675,6 @@ async def update_quota(
 以下能力属于 RFC 规划的一部分，对应的阶段尚未实现，此处列出以便对齐接口：
 
 - **Python 中间件**：用 Python 编写业务级中间件，接收 `Request` 对象与 `call_next`，在调用下游前后执行逻辑，支持热更新。它与 Rust 过滤器是两种不同的机制：Rust 过滤器是编译期确定的 Tower Layer，在请求进入 Python 之前拦截；Python 中间件运行在嵌入式 CPython 中，处理租户配额、审计这类业务逻辑。两者在 `Service` 中分层编排，Rust 过滤器在前，Python 中间件在后。
-- **流式响应钩子**：对 `text/event-stream` 这类流式响应提供逐块的异步回调，不把整个响应读入内存。回调收到的是只读的字节块，可以原样返回，也可以替换内容。
 - **请求头的修改**：`req.set_header(...)`，供中间件向下游传递信息。
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
 
@@ -683,7 +682,6 @@ async def update_quota(
 
 以下各项接口形态已经与 FastAPI 对齐或已确认需要，但实现尚未完成：
 
-- **真正的流式响应**：`StreamingResponse` 目前是"读完再发"的简化版（见 4.1 节）。真正的实现需要 Rust 侧支持分块响应体：handler 返回带 `__pyrox_stream__` 的对象时，不等待它读完，而是把迭代器包装成 `Stream<Item = Bytes>` 交给 `Body::from_stream`，在 Tokio 的任务上下文里逐块 `anext()`。需要处理客户端断开（丢弃迭代器、执行 `finally`）、背压与 `Content-Length` 缺失时的 `Transfer-Encoding: chunked`。过滤器 `body_filter` 阶段的逐块回调（上一条"流式响应钩子"）依赖同一机制。
 
 #### 已完成的对齐项
 

@@ -780,6 +780,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "axum",
+ "bytes",
  "futures-util",
  "http",
  "http-body-util",
@@ -792,6 +793,7 @@ dependencies = [
  "opentelemetry-stdout",
  "opentelemetry_sdk",
  "pyo3",
+ "pyo3-async-runtimes",
  "pyrox-rt",
  "serde_json",
  "serde_urlencoded",
