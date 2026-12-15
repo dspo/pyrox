@@ -162,6 +162,9 @@ impl ServiceBuilder {
 #[derive(Clone, Debug)]
 pub struct StaticDir {
     pub directory: PathBuf,
+    /// 挂载前缀（``app.mount("/static", StaticFiles(...))``）：请求路径先去掉它再映射到目录。
+    /// ``None`` 时请求路径原样映射到目录（目录就是站点根）。
+    pub strip_path: Option<String>,
 }
 
 pub enum Upstream {
@@ -177,7 +180,12 @@ impl Upstream {
     }
 
     pub fn static_dir(directory: PathBuf) -> Upstream {
-        Upstream::Static(StaticDir { directory })
+        Upstream::Static(StaticDir { directory, strip_path: None })
+    }
+
+    /// 挂载在前缀下的静态目录：请求路径先去掉 ``strip_path`` 再映射到 ``directory``。
+    pub fn static_mounted(directory: PathBuf, strip_path: String) -> Upstream {
+        Upstream::Static(StaticDir { directory, strip_path: Some(strip_path) })
     }
 
     /// 远程集群，并指定转发时如何处理 Host 头。
@@ -339,9 +347,9 @@ mod tests {
     #[test]
     fn specific_route_beats_wildcard_regardless_of_order() {
         let routes = vec![
-            Route { id: "wild".into(), paths: vec!["/*".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![] },
-            Route { id: "exact".into(), paths: vec!["/api/goods".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![] },
-            Route { id: "detail".into(), paths: vec!["/api/goods/{code}".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![] },
+            Route { id: "wild".into(), paths: vec!["/*".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![], status_code: 200, response_validator: None },
+            Route { id: "exact".into(), paths: vec!["/api/goods".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![], status_code: 200, response_validator: None },
+            Route { id: "detail".into(), paths: vec!["/api/goods/{code}".into()], methods: vec![], priority: 0, service: Arc::new(Service::anonymous()), filters: vec![], status_code: 200, response_validator: None },
         ];
         let mut tree = matchit::Router::new();
         for r in &routes {

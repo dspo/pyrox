@@ -228,9 +228,15 @@ handler 的参数获取有三种方式，按接口形态选择：签名绑定（
 
 查询参数可以是多值的：注解为 `list[T]`（或 `tuple` / `set`，可带 `| None`）时，从 `req.query_list` 取出全部同名值（`?tags=a&tags=b` -> `["a", "b"]`），整表交给 Pydantic 校验器转换元素类型，`min_length` 之类的约束作用于元素个数；`Query()` 标记可以省略，`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 行为相同（写了 `Path()` 等其他标记时来源由标记决定）。`req.query`（以及 `ctx["query"]`）对同名参数仍只保留一个值；`req.query_list` 与 `ctx["query_list"]` 保留重复的键。
 
-`Request` 还提供 `req.url`（`http://host/path?query`）与 `req.base_url`（`http://host/`）：host 取 `Host` 头，缺失时（HTTP/2）取 URI 的 authority，再缺失时为 `localhost`；引擎只处理明文连接，请求里没有 scheme 时按 `http`。路由可以用 `name` 命名，`app.url_for(name, **path_params)` 按名字反查路径（`{id}` 替换为 `str(params["id"])`，通配 `{*rest}` 替换为各段的 `/` 连接），对应 FastAPI 的 `url_path_for`；没有这个名字的路由或缺少路径参数时抛 `KeyError`。
+`Request` 还提供 `req.url`（`http://host/path?query`）与 `req.base_url`（`http://host/`）：host 取 `Host` 头，缺失时（HTTP/2）取 URI 的 authority，再缺失时为 `localhost`；引擎只处理明文连接，请求里没有 scheme 时按 `http`。路由可以用 `name` 命名，`app.url_for(name, **path_params)` 按名字反查路径（`{id}` 替换为 `str(params["id"])`，通配 `{*rest}` 替换为各段的 `/` 连接），对应 FastAPI 的 `url_path_for`；没有这个名字的路由或缺少路径参数时抛 `KeyError`。以 `/*` 结尾的路由（`app.mount` 生成的）把 `/*` 当作 `{*path}`：`app.url_for("static", path="css/app.css")` -> `/static/css/app.css`。
+
+请求头支持多值：`req.headers.get_list(name)` 返回同名头的全部值（按出现顺序，名称大小写不敏感），`req.headers.multi_items()` 返回全部 `(name, value)` 对；`req.headers.get(name)` 仍只取第一个值。参数标记 `Header()` 的注解为 `list[str]` 时取同名头的全部值，并把 `X-Forwarded-For: a, b` 这种在单个头里用逗号分隔的值拆开、去掉首尾空白（空片段丢弃），元素类型由注解转换、约束作用于元素个数；缺失时走默认值，必填时抛 `MissingParameter`。`Header()` 没有给 `alias` 时参数名中的下划线转为连字符（`x_forwarded_for` 读 `X-Forwarded-For`，与 FastAPI 的 `convert_underscores` 一致），`Header(convert_underscores=False)` 保留字面名称。
 
 响应的快捷方式除了 `JSONResponse`、`RedirectResponse`，还有 `HTMLResponse`（`text/html; charset=utf-8`）、`PlainTextResponse`（`text/plain; charset=utf-8`）与 `StreamingResponse`。`StreamingResponse(content)` 接受同步或异步迭代器，逐块产出 `bytes` 或 `str`。**目前是简化版**：引擎没有流式响应体，调用 handler 返回的对象上带有 `__pyrox_stream__` 时，引擎在与 handler 相同的任务上下文与请求上下文里等待它把迭代器读完，再按普通 `Response` 一次性发送；因此内存占用等于全部内容之和，也不减少首字节延迟。真正的流式响应体（边产出边发送）需要 Rust 侧支持分块响应，见 7.4 的待办。类上的 `streaming` 标志位为 `True`，供调用方识别。
+
+`Response.set_cookie(key, value="", max_age=None, expires=None, path="/", domain=None, secure=False, httponly=False, samesite="lax")` 与 `delete_cookie(key, ...)` 和 Starlette / FastAPI 同名同参：拼出 `Set-Cookie` 头，`samesite` 只接受 `lax` / `strict` / `none`（其他值抛 `ValueError`），`delete_cookie` 输出空值、`Max-Age=0` 与纪元起点的 `Expires`。同一个响应上多次调用会追加多条 `Set-Cookie`：`headers` 仍是 `dict[str, str]`（第一条放在里面，`res.headers["Set-Cookie"]` 可读），其余保存在私有属性里，`to_http()` 在有多条时输出 `list[tuple[str, str]]` 以保留重复键；引擎读取 `to_http()` 的响应头时同时接受 `dict` 与 `list[tuple]`。`JSONResponse(data, status_code=200, headers=None, media_type="application/json")` 的 `Content-Type` 默认是 `application/json`（不带 charset，与 FastAPI 一致），`application/problem+json` 这类厂商类型通过 `media_type` 传入；直接构造的 `Response(json_body=...)` 仍默认 `application/json; charset=utf-8`。
+
+静态文件有两种写法。`Route(path="/*", upstream=Upstream.static(directory="../web/dist"))` 把目录作为站点根：请求路径原样映射到目录中的文件（`/assets/app.js` -> `web/dist/assets/app.js`），xmj-mt 的前端就用这种写法。与 FastAPI 一致的写法是 `app.mount("/static", StaticFiles(directory="static"), name="static")`：生成一条路由，同时注册 `/static` 与 `/static/*`（`/static` 与 `/static/` 返回目录的 `index.html`），Upstream 带 `strip_path="/static"`，引擎提供文件时先去掉挂载前缀再映射到目录（`/static/css/app.css` -> `static/css/app.css`）。两种写法的 `directory` 都相对于配置文件所在的目录解析。Axum 0.8 的 `{*rest}` 不匹配空路径，因此引擎对每条以 `/*` 结尾的路由额外注册去掉 `*` 的路径（`/static/`），尾斜杠形式才能到达挂载点。
 
 `header_filter` 与 `body_filter` 阶段额外接收 `response`：前者可修改 `response.headers`，后者以字节块为单位处理 `response.body`。
 
@@ -680,6 +686,9 @@ async def update_quota(
 - **真正的流式响应**：`StreamingResponse` 目前是"读完再发"的简化版（见 4.1 节）。真正的实现需要 Rust 侧支持分块响应体：handler 返回带 `__pyrox_stream__` 的对象时，不等待它读完，而是把迭代器包装成 `Stream<Item = Bytes>` 交给 `Body::from_stream`，在 Tokio 的任务上下文里逐块 `anext()`。需要处理客户端断开（丢弃迭代器、执行 `finally`）、背压与 `Content-Length` 缺失时的 `Transfer-Encoding: chunked`。过滤器 `body_filter` 阶段的逐块回调（上一条"流式响应钩子"）依赖同一机制。
 
 #### 已完成的对齐项
+
+- 路由级 `dependencies`、`@app.exception_handler`、无标记的 `list[T]` 查询参数、`CORSMiddleware`、装饰器语法糖、`BackgroundTasks`。
+- 第三批小项：多值请求头（`Headers.get_list` / `multi_items`、`Header()` 的 `list[str]`、下划线转连字符）、`Response.set_cookie` / `delete_cookie`（引擎接受 `list[tuple]` 形式的响应头）、`JSONResponse(media_type=...)`、`app.mount` + `StaticFiles`。
 
 
 ## 8. 可观测性

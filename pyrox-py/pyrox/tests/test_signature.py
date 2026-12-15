@@ -41,13 +41,23 @@ from pyrox.tests.conftest import TRACE_ID, TRACEPARENT
 
 
 class FakeHeaders:
-    """名称大小写不敏感的请求头。"""
+    """名称大小写不敏感的请求头。``items`` 的值可以是字符串，也可以是字符串列表（同名头多次出现）。"""
 
-    def __init__(self, items: dict[str, str] | None = None):
-        self._items = {k.lower(): v for k, v in (items or {}).items()}
+    def __init__(self, items: dict[str, str | list[str]] | None = None):
+        # 与 Rust 侧的 HeaderMap 一致：按名称分组，组内保留出现顺序。
+        self._items: dict[str, list[str]] = {}
+        for k, v in (items or {}).items():
+            self._items.setdefault(k.lower(), []).extend([v] if isinstance(v, str) else list(v))
 
     def get(self, name: str, default: str | None = None) -> str | None:
-        return self._items.get(name.lower(), default)
+        values = self._items.get(name.lower())
+        return values[0] if values else default
+
+    def get_list(self, name: str) -> list[str]:
+        return list(self._items.get(name.lower(), ()))
+
+    def multi_items(self) -> list[tuple[str, str]]:
+        return [(k, v) for k, values in self._items.items() for v in values]
 
     def __contains__(self, name: str) -> bool:
         return name.lower() in self._items

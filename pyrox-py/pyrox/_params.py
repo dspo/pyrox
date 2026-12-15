@@ -85,9 +85,22 @@ class Path(ParamMarker):
 
 
 class Header(ParamMarker):
-    """从请求头取值，名称大小写不敏感：``token: Annotated[str, Header(alias="X-Token")]``。"""
+    """从请求头取值，名称大小写不敏感：``token: Annotated[str, Header(alias="X-Token")]``。
+
+    没有给 ``alias`` 时参数名中的下划线转为连字符（与 FastAPI 的 ``convert_underscores`` 一致）：
+    ``x_forwarded_for: Annotated[str | None, Header()]`` 读的是 ``X-Forwarded-For`` 头。
+    写 ``Header(alias="x_forwarded_for", convert_underscores=False)`` 可以保留字面名称。
+
+    注解为 ``list[str]`` 时取同名头的全部值（按出现顺序），并把 ``X-Forwarded-For: a, b`` 这种
+    逗号分隔的值拆开：``Annotated[list[str], Header()]`` -> ``["a", "b"]``。
+    """
 
     source = "header"
+    __slots__ = ("convert_underscores",)
+
+    def __init__(self, alias: str | None = None, convert_underscores: bool = True, **constraints: Any) -> None:
+        super().__init__(alias, **constraints)
+        self.convert_underscores = convert_underscores
 
 
 class Cookie(ParamMarker):

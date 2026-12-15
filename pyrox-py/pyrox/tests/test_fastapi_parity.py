@@ -398,7 +398,8 @@ def test_exception_handler_maps_business_exception_to_response():
 
     app.get("/x")(_raise_not_found)
     result = run(app.routes[0].upstream.handler(FakeRequest()))
-    assert result.to_http() == (404, {"Content-Type": "application/json; charset=utf-8"}, b'{"error": "not_found", "detail": "item 42"}')
+    # JSONResponse 的 Content-Type 与 FastAPI 一致：application/json，不带 charset。
+    assert result.to_http() == (404, {"Content-Type": "application/json"}, b'{"error": "not_found", "detail": "item 42"}')
 
 
 def test_exception_handler_sync_and_two_params():

@@ -139,7 +139,12 @@ fn read_upstream(py: Python<'_>, upstream: &Bound<'_, PyAny>, config_dir: &Path)
             if !directory.is_dir() {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!("静态目录不存在: {}", directory.display())));
             }
-            Ok(Upstream::static_dir(directory))
+            // 挂载前缀（`app.mount` 生成的路由）：请求路径先去掉它再映射到目录。
+            let strip_path: Option<String> = upstream.getattr("strip_path")?.extract()?;
+            match strip_path.filter(|p| !p.is_empty()) {
+                Some(prefix) => Ok(Upstream::static_mounted(directory, prefix)),
+                None => Ok(Upstream::static_dir(directory)),
+            }
         }
         "local" => {
             let handler = upstream.getattr("handler")?;

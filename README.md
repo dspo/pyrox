@@ -58,7 +58,7 @@ myapp/
 
 | 组 | 符号 |
 |---|---|
-| 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig` |
+| 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig`、`StaticFiles` |
 | 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`StreamingResponse`、`RedirectResponse`、`HTTPException` |
 | 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Form`、`File`、`UploadFile`、`Depends` |
 | 过滤器与追踪 | `Filter`、`CORSMiddleware`、`state`、`span`、`current_trace_id` |
@@ -83,7 +83,7 @@ async def create_user(body: CreateUser) -> dict:
     return {"created": body.name}
 ```
 
-需要读请求头、请求体或客户端地址时，用 `Request` 对象。`req.url` 是完整 URL（`http://host/path?query`），`req.base_url` 是 `http://host/`；`req.query` 对同名参数只保留一个，需要全部值时用 `req.query_list`（`dict[str, list[str]]`）。
+需要读请求头、请求体或客户端地址时，用 `Request` 对象。`req.url` 是完整 URL（`http://host/path?query`），`req.base_url` 是 `http://host/`；`req.query` 对同名参数只保留一个，需要全部值时用 `req.query_list`（`dict[str, list[str]]`）。请求头同理：`req.headers.get("X-Forwarded-For")` 只取第一个值，`req.headers.get_list("X-Forwarded-For")` 取同名头的全部值，`req.headers.multi_items()` 取全部 `(name, value)` 对，顺序都按出现顺序保留。
 
 查询参数可以声明为列表：`?tags=a&tags=b` 绑定为 `["a", "b"]`，元素类型由注解转换，`Query(min_length=...)` 等约束作用于元素个数。`Query()` 标记可以省略，`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 行为相同（`tuple` / `set` / `frozenset` 也支持）:
 
@@ -96,7 +96,15 @@ async def items(tags: list[str] = [], ids: Annotated[list[int], Query()] = []):
     return {"tags": tags, "ids": ids}
 ```
 
-响应除了返回字典（序列化为 JSON）之外，还可以返回 `Response` 对象或它的快捷方式：`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`RedirectResponse`。`StreamingResponse(content)` 接受同步或异步迭代器，逐块产出 `bytes` 或 `str`；目前引擎先把迭代器读完再一次性发送（简化版），真正的流式响应体见 RFC 待办。
+请求头也可以声明为列表（与 FastAPI 一致）：`x_forwarded_for: Annotated[list[str], Header()]` 取同名头的全部值，`X-Forwarded-For: a, b` 这种逗号分隔的值也拆开并去掉首尾空白。`Header()` 没有给 `alias` 时参数名中的下划线转为连字符（`x_token` 读 `X-Token` 头），需要保留字面名称时写 `Header(convert_underscores=False)`:
+
+```python
+@app.get("/api/forwarded")
+async def forwarded(x_forwarded_for: Annotated[list[str], Header()] = [], x_token: Annotated[str | None, Header()] = None):
+    return {"hops": x_forwarded_for, "token": x_token}
+```
+
+响应除了返回字典（序列化为 JSON）之外，还可以返回 `Response` 对象或它的快捷方式：`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`RedirectResponse`。`JSONResponse(data, status_code=200, headers=None, media_type="application/json")` 的 `Content-Type` 默认是 `application/json`（不带 charset），`application/problem+json` 这类厂商类型通过 `media_type` 传入。`StreamingResponse(content)` 接受同步或异步迭代器，逐块产出 `bytes` 或 `str`；目前引擎先把迭代器读完再一次性发送（简化版），真正的流式响应体见 RFC 待办。
 
 ```python
 from pyrox.http import get, HTMLResponse, StreamingResponse
@@ -134,6 +142,42 @@ async def admin(): ...
 
 app.include(admin_router, prefix="/admin", dependencies=[Depends(verify_token)])
 ```
+
+### Cookie
+
+`Response.set_cookie()` / `delete_cookie()` 与 Starlette、FastAPI 同名同参：
+
+```python
+@app.post("/login")
+async def login(body: Login) -> Response:
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie("session", token, max_age=3600, httponly=True, samesite="lax")
+    resp.set_cookie("theme", "dark")      # 同一个响应上多次调用会追加多条 Set-Cookie
+    return resp
+
+@app.post("/logout")
+async def logout() -> Response:
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("session")         # Max-Age=0、Expires 为纪元起点
+    return resp
+```
+
+参数：`key`、`value`、`max_age`（秒）、`expires`（纪元秒数或 `datetime`，按 GMT 格式化）、`path="/"`、`domain`、`secure`、`httponly`、`samesite`（只能是 `"lax"` / `"strict"` / `"none"`，其他值抛 `ValueError`）。handler 声明 `res: Response` 参数时也可以在它上面调用，返回字典时 Cookie 一并带到响应上。不需要手写 `res.headers["Set-Cookie"] = "..."`——`headers` 是字典，存不下重复的键。
+
+### 静态文件
+
+与 FastAPI 的写法一致，`app.mount(prefix, StaticFiles(directory=...), name=...)` 把一个目录挂到路径前缀下：
+
+```python
+from pyrox.http import App, StaticFiles
+
+app = App()
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+app.url_for("static", path="css/app.css")   # "/static/css/app.css"
+```
+
+`directory` 相对配置文件所在的目录解析（与 `Upstream.static` 一致，例如 `"../web/dist"`）。挂载点下的请求路径去掉前缀后对应目录中的文件（`/static/css/app.css` -> `static/css/app.css`），`/static` 与 `/static/` 返回目录的 `index.html`，未命中的路径返回 404。前端整体作为站点根时仍用 `Route(path="/*", upstream=Upstream.static(directory="../web/dist"))`，此时请求路径原样映射到目录。
 
 ## 异常处理器
 

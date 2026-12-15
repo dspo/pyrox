@@ -256,6 +256,33 @@ impl Headers {
         self.headers.contains_key(name.to_ascii_lowercase())
     }
 
+    /// 同名请求头的全部值，按出现顺序；不存在时为空列表。名称大小写不敏感。
+    ///
+    /// 多个 ``X-Forwarded-For`` 头各算一个值；单个头里用逗号分隔的列表（``a, b``）不在这里拆分，
+    /// 由调用方按需处理。
+    pub fn get_list<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+        let lower = name.to_ascii_lowercase();
+        let list = PyList::empty(py);
+        for value in self.headers.get_all(&lower) {
+            // 非 ASCII 的值（例如 base64 二进制）无法按 str 读取时跳过，与 ``get`` 的行为一致。
+            if let Ok(vs) = value.to_str() {
+                list.append(vs)?;
+            }
+        }
+        Ok(list)
+    }
+
+    /// 全部请求头的 ``(name, value)`` 对，按出现顺序，同名头出现多次。名称为小写。
+    pub fn multi_items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for (name, value) in &self.headers {
+            if let Ok(vs) = value.to_str() {
+                list.append((name.as_str(), vs))?;
+            }
+        }
+        Ok(list)
+    }
+
     /// 返回全部请求头的字典，键为小写。
     pub fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);

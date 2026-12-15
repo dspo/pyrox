@@ -274,12 +274,7 @@ impl PyroxService {
             }
             let triple = bound.call_method0("to_http")?;
             let status: i64 = triple.get_item(0)?.extract()?;
-            let headers: Vec<(String, String)> = triple
-                .get_item(1)?
-                .cast::<PyDict>()?
-                .iter()
-                .map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?)))
-                .collect::<PyResult<_>>()?;
+            let headers = response_headers(&triple.get_item(1)?)?;
             let body: Vec<u8> = triple.get_item(2)?.extract()?;
             Ok(Some((status, headers, body)))
         });
@@ -361,6 +356,21 @@ async fn drain_stream(callable: &pyrox_rt::PyCallable, obj: &Py<PyAny>, ctx_stat
         Some(coro) => callable.await_with_context_dict(coro, Python::attach(|py| ctx_state.clone_ref(py))).await.map(|_| ()),
         None => Ok(()),
     }
+}
+
+/// 读取 ``Response.to_http()`` 返回的响应头：``dict[str, str]``，或保留重复键的 ``[(name, value), ...]``
+/// （多条 ``Set-Cookie`` 时 Python 侧返回列表）。两种形式都按出现顺序转为 ``Vec<(String, String)>``。
+fn response_headers(headers: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
+    if let Ok(dict) = headers.cast::<PyDict>() {
+        return dict.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?))).collect();
+    }
+    if let Ok(list) = headers.cast::<PyList>() {
+        return list.iter().map(|pair| pair.extract::<(String, String)>()).collect();
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "to_http() 的响应头必须是 dict 或 (name, value) 对的列表，得到 {}",
+        headers.get_type().name()?
+    )))
 }
 
 /// 以字典的形式提供请求数据，兼容已有的 handler 写法。
@@ -502,7 +512,7 @@ async fn serve_static(dir: &crate::topology::StaticDir, path: &str) -> Response<
     if decoded.split('/').any(|seg| seg == "..") {
         return plain(StatusCode::FORBIDDEN, "error=forbidden");
     }
-    let rel = decoded.trim_start_matches('/');
+    let rel = static_relative_path(dir, &decoded);
     // 空路径对应目录下的 index.html；以 / 结尾或解析到目录时也取其中的 index.html。
     let mut file = if rel.is_empty() { dir.directory.join("index.html") } else { dir.directory.join(rel) };
     if file.is_dir() {
@@ -516,6 +526,21 @@ async fn serve_static(dir: &crate::topology::StaticDir, path: &str) -> Response<
         Ok(resp) => resp,
         Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "error=internal"),
     }
+}
+
+/// 请求路径（已百分号解码）对应 ``dir`` 下的相对路径：去掉挂载前缀与开头的 ``/``。
+/// 没有挂载前缀时请求路径原样映射（目录就是站点根）；挂载点本身映射为空，对应目录的 ``index.html``。
+fn static_relative_path<'a>(dir: &crate::topology::StaticDir, decoded: &'a str) -> &'a str {
+    let prefix = dir.strip_path.as_deref();
+    let stripped = match prefix {
+        Some(prefix) => match decoded.strip_prefix(prefix) {
+            Some("") => Some(""),
+            Some(rest) if rest.starts_with('/') => Some(rest),
+            _ => None, // 不属于这个挂载点（路由不会这样匹配）：退回原样映射。
+        },
+        None => Some(decoded),
+    };
+    stripped.unwrap_or(decoded).trim_start_matches('/')
 }
 
 fn mime_for(ext: &str) -> Option<&'static str> {
@@ -567,12 +592,7 @@ fn response_from_py(obj: &Py<PyAny>) -> Response<Body> {
         }
         let triple = bound.call_method0("to_http")?;
         let status: i64 = triple.get_item(0)?.extract()?;
-        let headers: Vec<(String, String)> = triple
-            .get_item(1)?
-            .cast::<PyDict>()?
-            .iter()
-            .map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?)))
-            .collect::<PyResult<_>>()?;
+        let headers = response_headers(&triple.get_item(1)?)?;
         let body: Vec<u8> = triple.get_item(2)?.extract()?;
         Ok(Some((status, headers, body)))
     });
@@ -770,8 +790,13 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
     for route in &topo.routes {
         let route = Arc::new(route.clone());
         for path in &route.paths {
-            // Axum 0.8 的 {/*rest} 不匹配空路径：根通配 /* 需要同时注册 "/" 与 "/{*rest}"。
-            let axum_paths: Vec<String> = if path == "/*" { vec!["/".to_string(), "/{*rest}".to_string()] } else { vec![Topology::axum_path(path)] };
+            // Axum 0.8 的 {/*rest} 不匹配空路径：根通配 /* 需要同时注册 "/" 与 "/{*rest}"；
+            // 同理 /static/* 需要额外注册 "/static/"，尾斜杠形式才能到达挂载点（返回目录的 index.html）。
+            let axum_paths: Vec<String> = match path.strip_suffix('*') {
+                Some(prefix) if prefix.trim_end_matches('/').is_empty() => vec!["/".to_string(), "/{*rest}".to_string()],
+                Some(prefix) => vec![Topology::axum_path(path), prefix.to_string()],
+                None => vec![path.to_string()],
+            };
             let methods: Vec<axum::http::Method> = route.methods.iter().cloned().collect();
             // 每个端点：一个真正的 Axum handler，用提取器拿到路径参数后交给 PyroxService。
             let make = {
@@ -828,4 +853,41 @@ async fn dispatch(st: RouteState, raw: RawPathParams, req: Request) -> Response<
     parts.extensions.insert(params);
     let svc = st.svc.clone();
     svc.handle(st, Request::from_parts(parts, body)).await
+}
+
+#[cfg(test)]
+mod static_path_tests {
+    use super::static_relative_path;
+    use crate::topology::StaticDir;
+    use std::path::PathBuf;
+
+    fn dir(strip_path: Option<&str>) -> StaticDir {
+        StaticDir { directory: PathBuf::from("/web"), strip_path: strip_path.map(str::to_string) }
+    }
+
+    /// ``Route(path="/*", upstream=Upstream.static(directory))``：目录就是站点根，请求路径原样映射。
+    #[test]
+    fn unmounted_directory_maps_path_as_is() {
+        let d = dir(None);
+        assert_eq!(static_relative_path(&d, "/assets/app.js"), "assets/app.js");
+        assert_eq!(static_relative_path(&d, "/"), "");
+        assert_eq!(static_relative_path(&d, "/a/b/"), "a/b/");
+    }
+
+    /// ``app.mount("/static", StaticFiles(...))``：挂载点本身对应目录根，其下的路径去掉前缀。
+    #[test]
+    fn mounted_directory_strips_prefix() {
+        let d = dir(Some("/static"));
+        assert_eq!(static_relative_path(&d, "/static/css/app.css"), "css/app.css");
+        assert_eq!(static_relative_path(&d, "/static"), "");
+        assert_eq!(static_relative_path(&d, "/static/"), "");
+        assert_eq!(static_relative_path(&d, "/static/a/b.html"), "a/b.html");
+    }
+
+    /// 前缀只在路径边界上剥离：``/staticfoo`` 不会变成 ``foo``。
+    #[test]
+    fn prefix_only_stripped_at_segment_boundary() {
+        let d = dir(Some("/static"));
+        assert_eq!(static_relative_path(&d, "/staticfoo/x"), "staticfoo/x");
+    }
 }

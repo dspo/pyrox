@@ -21,6 +21,7 @@ import os
 import re
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
@@ -73,6 +74,7 @@ __all__ = [
     "Filter", "CORSMiddleware",
     # 应用与路由
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
+    "StaticFiles",
     # 依赖
     # 参数标记与依赖：与 FastAPI 同名同形
     "Query", "Path", "Header", "Cookie", "Body", "Form", "File", "UploadFile", "Depends",
@@ -89,17 +91,19 @@ __all__ = [
 
 
 
+import datetime
 import json as _json
 from typing import Any, Mapping
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class Response(BaseModel):
     """handler 的自定义响应：状态码、响应头与响应体。
 
     引擎按类名识别这个类型；``body`` 是字符串时原样发送，``json_body`` 不为 ``None`` 时
-    序列化为 JSON 并自动设置 ``Content-Type``。
+    序列化为 JSON 并自动设置 ``Content-Type``。用 :meth:`set_cookie` / :meth:`delete_cookie`
+    设置 Cookie：同名键可以多次设置，``to_http()`` 输出时不会互相覆盖。
     """
 
     status_code: int = Field(default=200, ge=100, le=599)
@@ -107,26 +111,121 @@ class Response(BaseModel):
     body: str | bytes | None = None
     json_body: Any = None
     media_type: str | None = None
+    # set_cookie 追加的第 2 个及之后的 Set-Cookie 值。headers 是 dict，存不了重复键：第 1 个值
+    # 放在 headers 里（保持 ``res.headers["Set-Cookie"]`` 可读），其余放这里，to_http() 时一并输出。
+    _extra_cookies: list[str] = PrivateAttr(default_factory=list)
 
-    def to_http(self) -> tuple[int, dict[str, str], bytes]:
-        """转换为引擎可读取的 ``(status_code, headers, body_bytes)``。"""
+    _SAMESITE_VALUES = ("lax", "strict", "none")
+
+    def set_cookie(
+        self,
+        key: str,
+        value: str = "",
+        max_age: int | None = None,
+        expires: int | datetime.datetime | None = None,
+        path: str = "/",
+        domain: str | None = None,
+        secure: bool = False,
+        httponly: bool = False,
+        samesite: Literal["lax", "strict", "none"] = "lax",
+    ) -> None:
+        """设置一个响应 Cookie，签名与 Starlette / FastAPI 的 ``Response.set_cookie`` 一致。
+
+        ``max_age`` 是存活秒数（``Max-Age``），``expires`` 是纪元秒数或 ``datetime``（``Expires``，
+        按 GMT 格式化）。``samesite`` 只能是 ``"lax"`` / ``"strict"`` / ``"none"``，其他值抛 ``ValueError``。
+        同一个 ``Response`` 上多次调用会追加多条 ``Set-Cookie``，不会互相覆盖。
+        """
+        if samesite is not None and samesite.lower() not in self._SAMESITE_VALUES:
+            raise ValueError("samesite must be either 'lax', 'strict', or 'none'")
+        cookie: list[str] = [f"{key}={_quote_cookie(value)}"]
+        if max_age is not None:
+            cookie.append(f"Max-Age={max_age}")
+        if expires is not None:
+            cookie.append(f"Expires={_format_cookie_expires(expires)}")
+        if path is not None:
+            cookie.append(f"Path={path}")
+        if domain is not None:
+            cookie.append(f"Domain={domain}")
+        if secure:
+            cookie.append("Secure")
+        if httponly:
+            cookie.append("HttpOnly")
+        if samesite is not None:
+            cookie.append(f"SameSite={samesite.lower()}")
+        self._append_set_cookie("; ".join(cookie))
+
+    def delete_cookie(
+        self,
+        key: str,
+        path: str = "/",
+        domain: str | None = None,
+        secure: bool = False,
+        httponly: bool = False,
+        samesite: Literal["lax", "strict", "none"] = "lax",
+    ) -> None:
+        """让浏览器删除一个 Cookie：值为空、``Max-Age=0`` 且 ``Expires`` 为纪元起点。"""
+        self.set_cookie(key, value="", max_age=0, expires=0, path=path, domain=domain, secure=secure, httponly=httponly, samesite=samesite)
+
+    def _append_set_cookie(self, value: str) -> None:
+        """追加一条 Set-Cookie：第 1 条进 headers，之后的进 _extra_cookies。"""
+        if "Set-Cookie" in self.headers:
+            self._extra_cookies.append(value)
+        else:
+            self.headers["Set-Cookie"] = value
+
+    def to_http(self) -> tuple[int, dict[str, str] | list[tuple[str, str]], bytes]:
+        """转换为引擎可读取的 ``(status_code, headers, body_bytes)``。
+
+        ``headers`` 一般是 ``dict[str, str]``；用 :meth:`set_cookie` 设置了多个 Cookie 时是
+        ``list[tuple[str, str]]``，以保留重复的 ``Set-Cookie`` 键（引擎两种形式都接受）。
+        """
         headers = dict(self.headers)
         if self.json_body is not None:
             payload = _json.dumps(self.json_body, ensure_ascii=False).encode("utf-8")
-            headers.setdefault("Content-Type", "application/json; charset=utf-8")
-            return self.status_code, headers, payload
-        if isinstance(self.body, bytes):
+            # json_body 的默认 Content-Type：显式给出 media_type 时用它（JSONResponse 为 application/json），
+            # 否则沿用 application/json; charset=utf-8。headers 里已有的 Content-Type 优先。
+            headers.setdefault("Content-Type", self.media_type or "application/json; charset=utf-8")
+        elif isinstance(self.body, bytes):
             payload = self.body
         else:
             payload = (self.body or "").encode("utf-8")
         if self.media_type and "Content-Type" not in headers:
             headers["Content-Type"] = self.media_type
-        return self.status_code, headers, payload
+        if not self._extra_cookies:
+            return self.status_code, headers, payload
+        # 有多条 Set-Cookie：headers 里的其他头在前，全部 Set-Cookie 按设置顺序在后。
+        cookies = [headers.pop("Set-Cookie"), *self._extra_cookies]
+        return self.status_code, [*headers.items(), *(("Set-Cookie", c) for c in cookies)], payload
 
 
-def JSONResponse(data: Any, status_code: int = 200, headers: Mapping[str, str] | None = None) -> Response:
-    """返回 JSON 响应的快捷方式。"""
-    return Response(status_code=status_code, headers=dict(headers or {}), json_body=data)
+def _quote_cookie(value: str) -> str:
+    """Cookie 值按 RFC 6265 §4.1.1 输出：含有 cookie-value 不允许的字符或空白时加双引号，内部的
+    ``"`` 与 ``\\`` 转义；其他值原样输出（``session=abc`` 而不是 ``session="abc"``）。"""
+    if value and all(c.isalnum() or c in "!#$%&'*+-.^_`|~" for c in value):
+        return value
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _format_cookie_expires(expires: int | datetime.datetime) -> str:
+    """``Expires`` 属性的值：``datetime`` 或纪元秒数都转为 ``Wdy, DD Mon YYYY HH:MM:SS GMT``。
+
+    naive ``datetime`` 按 UTC 处理（Starlette 用 ``timezone.make_aware``，国内环境默认时区会让同一个
+    naive 值得到不同的结果；Cookie 的 Expires 只有 GMT 一种表示，按 UTC 更不会出错）。
+    """
+    if isinstance(expires, datetime.datetime):
+        dt = expires.replace(tzinfo=datetime.timezone.utc) if expires.tzinfo is None else expires.astimezone(datetime.timezone.utc)
+    else:
+        dt = datetime.datetime.fromtimestamp(expires, tz=datetime.timezone.utc)
+    return dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
+def JSONResponse(data: Any, status_code: int = 200, headers: Mapping[str, str] | None = None, media_type: str | None = "application/json") -> Response:
+    """返回 JSON 响应的快捷方式。
+
+    ``media_type`` 默认 ``application/json``（不带 charset，与 FastAPI 一致）；``application/problem+json``
+    这类厂商类型直接传入即可。``headers`` 里显式给出的 ``Content-Type`` 优先。
+    """
+    return Response(status_code=status_code, headers=dict(headers or {}), json_body=data, media_type=media_type)
 
 
 def RedirectResponse(location: str, status_code: int = 302) -> Response:
@@ -406,8 +505,12 @@ class Upstream(BaseModel):
     # 与 dependencies 一样由 ``Route`` 合并进来，不参与序列化。
     exception_handlers: dict[Any, Callable] | None = Field(default=None, exclude=True)
 
-    # static 专用：目录的绝对路径
+    # static 专用：目录，按用户给出的原值保存（相对路径在加载期由 Rust 侧相对配置目录解析）
     directory: str | None = None
+    # static 专用：挂载前缀（``app.mount("/static", StaticFiles(...))``）。请求路径先去掉它再映射到目录：
+    # ``/static/css/app.css`` -> ``directory/css/app.css``，与 Starlette 的 ``Mount`` 一致。
+    # 手写 ``Upstream.static(directory)`` 时为 None，请求路径原样映射到目录（目录就是站点根）。
+    strip_path: str | None = None
 
     @classmethod
     def remote(
@@ -439,12 +542,15 @@ class Upstream(BaseModel):
         return cls(kind="local", handler=handler, dependencies=list(dependencies))
 
     @classmethod
-    def static(cls, directory: str | Path) -> Upstream:
+    def static(cls, directory: str | Path, strip_path: str | None = None) -> Upstream:
         """构造一个静态文件 Upstream：请求路径对应 ``directory`` 下的文件。
 
         ``directory`` 相对于配置文件所在的目录解析。未命中的路径返回 404，不会落到其他路由。
+        请求路径原样映射到目录（``directory`` 是站点根，例如 ``Route(path="/*", upstream=Upstream.static("web/dist"))``
+        让 ``/assets/app.js`` 对应 ``web/dist/assets/app.js``）。要把目录挂在某个前缀下时用
+        :meth:`App.mount`，它通过 ``strip_path`` 让请求路径先去掉前缀再映射。
         """
-        return cls(kind="static", directory=str(directory))
+        return cls(kind="static", directory=str(directory), strip_path=strip_path.rstrip("/") if strip_path else None)
 
     @model_validator(mode="after")
     def _check_kind(self) -> Upstream:
@@ -478,6 +584,24 @@ class WeightedTarget(BaseModel):
     upstream: Upstream
     weight: int = Field(default=1, gt=0)  # 必须 > 0
 
+
+
+@dataclass(frozen=True)
+class StaticFiles:
+    """一个静态文件目录，与 FastAPI / Starlette 的 ``StaticFiles`` 同名：``StaticFiles(directory="static")``。
+
+    只持有目录名，配合 :meth:`App.mount` 使用：
+
+    .. code-block:: python
+
+        app.mount("/static", StaticFiles(directory="static"), name="static")
+
+    ``directory`` 相对于配置文件所在的目录解析（与 ``Upstream.static`` 一致）；挂载点下的请求路径
+    去掉前缀后对应目录中的文件（``/static/css/app.css`` -> ``static/css/app.css``），目录默认返回
+    其中的 ``index.html``，未命中的路径返回 404。
+    """
+
+    directory: str
 
 
 class Service(BaseModel):
@@ -1234,13 +1358,39 @@ class App:
 
         对应 FastAPI 的 ``url_path_for``（返回路径，不含 scheme 与 host；需要完整 URL 时拼上
         ``req.base_url``）。``{id}`` 替换为 ``str(path_params["id"])``，通配 ``{*rest}`` 替换为
-        各段的 ``/`` 连接（接受列表或字符串）。没有这个名字的路由、或缺少某个路径参数时抛 ``KeyError``。
+        各段的 ``/`` 连接（接受列表或字符串）。以 ``/*`` 结尾的路由（``app.mount`` 生成的、或手写的
+        ``Route(path="/static/*")``）把 ``/*`` 当作 ``{*path}``：``app.url_for("static", path="css/app.css")``
+        -> ``"/static/css/app.css"``。没有这个名字的路由、或缺少某个路径参数时抛 ``KeyError``。
         包含通过 ``include`` 合并进来的路由，查找的是合并后的路径（带 prefix）。
         """
         route = next((r for r in self._routes if r.name == name), None)
         if route is None:
             raise KeyError(f"no route named {name!r}")
-        return _fill_path(route.paths[0], path_params)
+        # 挂载的路由同时注册了 ``/static`` 与 ``/static/*``，反查时用带通配的那条才能填入 path。
+        pattern = next((p for p in route.paths if p.endswith("/*")), route.paths[0])
+        if pattern.endswith("/*"):
+            pattern = pattern[:-1] + "{*path}"
+        return _fill_path(pattern, path_params)
+
+    def mount(self, prefix: str, app: StaticFiles, name: str | None = None) -> Route:
+        """把一个静态文件目录挂到某个路径前缀下，对应 FastAPI 的 ``app.mount``。
+
+        .. code-block:: python
+
+            app.mount("/static", StaticFiles(directory="static"), name="static")
+            app.url_for("static", path="css/app.css")   # "/static/css/app.css"
+
+        生成一条 ``Route`` 追加到 ``routes``：路径同时注册 ``prefix`` 本身与 ``prefix + "/*"``
+        （``/static`` 返回目录的 ``index.html``），Upstream 是 ``Upstream.static(directory, strip_path=prefix)``：
+        请求路径去掉前缀后对应目录中的文件。``directory`` 相对配置文件目录解析，与 ``Upstream.static``
+        一致。目前只支持挂载 :class:`StaticFiles`，其他对象抛 ``TypeError``。
+        """
+        if not isinstance(app, StaticFiles):
+            raise TypeError(f"mount 目前只支持 StaticFiles，得到 {type(app).__name__}")
+        prefix = "/" + prefix.strip("/")
+        route = Route(paths=[prefix, prefix + "/*"], upstream=Upstream.static(app.directory, strip_path=prefix), name=name)
+        self._routes.append(route)
+        return route
 
     def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         """注册 GET（含 HEAD）路由。"""

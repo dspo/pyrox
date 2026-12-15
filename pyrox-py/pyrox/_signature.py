@@ -40,10 +40,15 @@ __all__ = [
 
 
 class Headers:
-    """请求头集合：``get(name, default=None)`` 名称大小写不敏感，支持 ``"Name" in headers``。"""
+    """请求头集合：``get(name, default=None)`` 名称大小写不敏感，支持 ``"Name" in headers``。
+
+    同名头出现多次时用 :meth:`get_list` 取全部值；:meth:`multi_items` 返回全部 ``(name, value)`` 对。
+    """
 
     def get(self, name: str, default: str | None = None) -> str | None: ...
     def __contains__(self, name: str) -> bool: ...
+    def get_list(self, name: str) -> list[str]: ...
+    def multi_items(self) -> list[tuple[str, str]]: ...
 
 
 class BodyProxy:
@@ -73,6 +78,7 @@ class Request:
         query: dict[str, str]            # 已解析的查询参数；同名参数只保留一个
         query_list: dict[str, list[str]] # 全部查询参数，保留重复的键：?tags=a&tags=b -> {"tags": ["a", "b"]}
         headers: Headers                 # get(name, default=None)，名称大小写不敏感；支持 "Name" in headers
+                                          # get_list(name) 取同名头的全部值；multi_items() 取全部 (name, value) 对
         path_params: dict[str, str]      # 路由模式中的路径参数，例如 {"tenant_id": "42"}
         cookies: dict[str, str]           # 解析后的 Cookie
         body: BodyProxy                 # 按需读取：await body.json() / await body.form() / await body.bytes()
@@ -292,7 +298,8 @@ def _step_response() -> Extractor:
 def _merge_response(result: Any, res: Any) -> Any:
     """handler 返回字典且修改过注入的 Response 时，把 status_code / headers 合并到响应上。
 
-    返回值是 Response 对象时以返回值为准，不合并。
+    返回值是 Response 对象时以返回值为准，不合并。用 ``res.set_cookie`` 设置的 Cookie 也一并带上
+    （``headers`` 只能存一条 Set-Cookie，其余的在私有属性里）。
     """
     from pyrox.http import Response
 
@@ -300,7 +307,9 @@ def _merge_response(result: Any, res: Any) -> Any:
         return result
     if res.status_code == 200 and not res.headers:
         return result  # 没有修改，不必包装
-    return Response(json_body=result, status_code=res.status_code, headers=dict(res.headers))
+    merged = Response(json_body=result, status_code=res.status_code, headers=dict(res.headers))
+    merged._extra_cookies = list(res._extra_cookies)
+    return merged
 
 
 def _step_depends(marker: DependsMarker) -> Extractor:
@@ -369,17 +378,42 @@ def _sequence_origin(target: Any) -> Any:
     return origin if origin in (list, tuple, set, frozenset) else None
 
 
+def _split_header_values(values: Any) -> list[str] | None:
+    """把 ``Headers.get_list`` 的结果整理成 ``list[str]``：每个值再按逗号拆分并去掉首尾空白。
+
+    ``X-Forwarded-For: a, b`` 这种在一个头里用逗号分隔的列表与多个同名头等价（RFC 9110 §5.3）。
+    拆分后为空的片段丢弃（代理拼接时常见的尾部逗号不产生 ``""`` 元素）。
+    没有该头时返回 None，让调用方走默认值或缺失处理；头存在但没有值时为 ``[]``。
+    """
+    if not values:
+        return None
+    out: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            return list(values)
+        out.extend(part for part in (piece.strip() for piece in value.split(",")) if part)
+    return out
+
+
 def _step_param(name: str, target: Any, has_default: bool, default: Any, marker: ParamMarker | None = None) -> Extractor:
     """按参数标记的来源取值：query / path / header / cookie / body。没有标记时合并 path 与 query。"""
     source = marker.source if marker else "path_query"
     key = marker.alias if marker and marker.alias else name
+    # Header 没有给 alias 时参数名中的下划线转为连字符（与 FastAPI 的 convert_underscores 一致）：
+    # ``x_forwarded_for`` 读的是 ``X-Forwarded-For`` 头。
+    if source == "header" and not marker.alias and marker.convert_underscores:
+        key = key.replace("_", "-")
     # 多值查询参数：注解为 list[T] 等序列且来源是 query 时，取出全部同名值（``?tags=a&tags=b`` -> ["a", "b"]），
     # 整表交给标记上的 Pydantic 校验器转换元素类型并应用约束（``min_length`` 等作用于元素个数）。
     multi = source == "query" and _sequence_origin(target) is not None
+    # 多值请求头：注解为 list[T] 且来源是 header 时，取同名头的全部值，并拆开逗号分隔的列表。
+    multi_header = source == "header" and _sequence_origin(target) is not None
 
     def lookup(req: Any, context: dict[str, Any]) -> Any:
         if multi:
             return req.query_list.get(key)
+        if multi_header:
+            return _split_header_values(req.headers.get_list(key))
         if source == "query":
             return req.query.get(key)
         if source == "path":
