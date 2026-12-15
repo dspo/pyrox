@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, Callable, TypeVar
 
 import pydantic
 
@@ -26,14 +26,19 @@ T = TypeVar("T")
 
 
 class ParamMarker:
-    """参数标记的基类。``source`` 决定去请求的哪里取值，``constraints`` 是 Pydantic 的约束关键字。"""
+    """参数标记的基类。``source`` 决定去请求的哪里取值，``constraints`` 是 Pydantic 的约束关键字。
+
+    ``default_factory`` 与 ``dataclasses`` 同名：参数缺失时调用它得到默认值，每次调用新建一个对象，
+    因此 ``Query(default_factory=list)`` 这种可变默认值不会在请求之间共享。
+    """
 
     source: str = ""
-    __slots__ = ("alias", "constraints", "_adapter", "_constraint")
+    __slots__ = ("alias", "constraints", "default_factory", "_adapter", "_constraint")
 
-    def __init__(self, alias: str | None = None, **constraints: Any) -> None:
+    def __init__(self, alias: str | None = None, *, default_factory: Callable[[], Any] | None = None, **constraints: Any) -> None:
         self.alias = alias
         self.constraints = constraints
+        self.default_factory = default_factory
         # 加载期由 bind 填充。
         self._adapter: pydantic.TypeAdapter[Any] | None = None
         self._constraint: pydantic.TypeAdapter[Any] | None = None
@@ -98,8 +103,8 @@ class Header(ParamMarker):
     source = "header"
     __slots__ = ("convert_underscores",)
 
-    def __init__(self, alias: str | None = None, convert_underscores: bool = True, **constraints: Any) -> None:
-        super().__init__(alias, **constraints)
+    def __init__(self, alias: str | None = None, convert_underscores: bool = True, *, default_factory: Callable[[], Any] | None = None, **constraints: Any) -> None:
+        super().__init__(alias, default_factory=default_factory, **constraints)
         self.convert_underscores = convert_underscores
 
 

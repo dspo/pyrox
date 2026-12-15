@@ -61,7 +61,7 @@ myapp/
 | 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig`、`StaticFiles` |
 | 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`StreamingResponse`、`RedirectResponse`、`HTTPException` |
 | 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Form`、`File`、`UploadFile`、`Depends` |
-| 过滤器与追踪 | `Filter`、`CORSMiddleware`、`state`、`span`、`current_trace_id` |
+| 过滤器与追踪 | `Filter`、`CorsLayer`、`state`、`span`、`current_trace_id` |
 
 顶层 `pyrox` 不导出任何符号。
 
@@ -305,12 +305,12 @@ async def me(user = state("user")) -> dict:
 
 ### CORS
 
-`CORSMiddleware` 与 FastAPI 的同名同参，在 pyrox 里是一个过滤器（`App(filters=[...])` 里的裸对象自动包装为 `Filter`）:
+`CorsLayer` 与 FastAPI 的同名同参，在 pyrox 里是一个过滤器（`App(filters=[...])` 里的裸对象自动包装为 `Filter`）:
 
 ```python
-from pyrox.http import App, CORSMiddleware
+from pyrox.http import App, CorsLayer
 
-app = App(filters=[CORSMiddleware(
+app = App(filters=[CorsLayer(
     allow_origins=["https://app.example.com"],
     allow_credentials=True,
     allow_methods=["GET", "POST"],

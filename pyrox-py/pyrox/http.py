@@ -53,29 +53,89 @@ try:
 except ImportError:  # pragma: no cover
 
     class UploadFile:  # type: ignore[no-redef]
-        """multipart/form-data 中的一个文件部分。运行期由 Rust 引擎提供实例。"""
+        """multipart/form-data 中的一个文件部分，与 FastAPI 的 ``UploadFile`` 对应。运行期由 Rust 引擎提供实例。
+
+        内容是 spooled 的：小于 ``PYROX_UPLOAD_MAX_MEMORY``（默认 1 MiB）放在内存，超过则写入临时文件，
+        随对象释放自动删除。``await read()``、``await write()``、``seek()`` 的语义与文件对象一致。
+        """
 
         filename: str
         content_type: str | None
         size: int
 
-        def read(self) -> bytes: ...
+        async def read(self, size: int = -1) -> bytes: ...
+        async def write(self, data: bytes) -> int: ...
+        def seek(self, offset: int, whence: int = 0) -> int: ...
+
+
+from pyrox._signature import WebSocketDisconnect  # noqa: E402
+
+
+class WebSocket:
+    """``@app.websocket("/ws")`` 的 handler 收到的 socket，与 FastAPI / Starlette 的 ``WebSocket`` 同名。
+
+    .. code-block:: python
+
+        @app.websocket("/ws")
+        async def ws(socket: WebSocket):
+            while True:
+                data = await socket.receive_text()
+                await socket.send_text(f"echo: {data}")
+
+    这个类**只用于类型注解**，运行期引擎传入的是 Rust 实现的对象（``pyrox_core`` 的 ``WebSocket``）。
+    ``accept()`` 只为与 FastAPI 的写法兼容：握手在 handler 调用之前已经由引擎完成（101），调用它不做任何事情。
+    ``receive_*()`` 在对端关闭连接时抛 :class:`WebSocketDisconnect`；handler 返回时引擎自动发送 Close 帧。
+    """
+
+    async def accept(self, subprotocol: str | None = None) -> None:
+        """不做任何事情：握手已由引擎完成。保留这个方法是为了与 FastAPI 的写法兼容。"""
+
+    async def receive_text(self) -> str:
+        """接收一帧文本；连接关闭时抛 ``WebSocketDisconnect``。"""
+        ...
+
+    async def receive_bytes(self) -> bytes:
+        """接收一帧二进制；连接关闭时抛 ``WebSocketDisconnect``。"""
+        ...
+
+    async def receive_json(self) -> Any:
+        """接收一帧并解析为 JSON；不是合法 JSON 时抛 ``ValueError``。"""
+        ...
+
+    async def send_text(self, data: str) -> None:
+        """发送一帧文本。"""
+        ...
+
+    async def send_bytes(self, data: bytes) -> None:
+        """发送一帧二进制。"""
+        ...
+
+    async def send_json(self, data: Any) -> None:
+        """把 ``data`` 序列化为 JSON 后作为文本帧发送。"""
+        ...
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        """发送 Close 帧（默认 1000，正常关闭）并关闭连接；重复调用不做任何事情。"""
+        ...
+
+
 from pyrox._depends import Depends, DependsMarker, T, T_co, depends, state, header, auth_subject, client_ip, trace_id  # noqa: F401
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 __all__ = [
+    "CompressionLayer", "CorsLayer",
     # 请求与响应
     "Request", "Headers", "Response", "JSONResponse", "RedirectResponse", "HTMLResponse", "PlainTextResponse", "StreamingResponse", "FileResponse",
     # 路由
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
     # 过滤器与依赖
-    "Filter", "CORSMiddleware",
+    "Filter", "CorsLayer", "CompressionLayer",
     # 应用与路由
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
-    "StaticFiles",
+    "StaticFiles", "WebSocket", "WebSocketDisconnect",
     # 依赖
     # 参数标记与依赖：与 FastAPI 同名同形
     "Query", "Path", "Header", "Cookie", "Body", "Form", "File", "UploadFile", "Depends",
@@ -359,6 +419,8 @@ class Filter(BaseModel):
     上增删响应头（``ctx["response_status"]`` 是状态码），返回 None 或返回 ctx 都可以。
 
     ``priority`` 数值大的先执行；作用域之间固定为：全局 → Service → Route。
+
+    ``CompressionLayer`` 不是过滤器：放在 ``filters`` 里时会被 ``App`` 提出来交给引擎（见 :class:`CompressionLayer`）。
     """
 
     obj: Any
@@ -382,126 +444,63 @@ class Filter(BaseModel):
         return type(self.obj).__name__
 
 
+class CompressionLayer(BaseModel):
+    """响应压缩，与 FastAPI / Starlette 的 ``CompressionLayer`` 同名同参；在 pyrox 里**不是**过滤器。
 
-class CORSMiddleware:
-    """跨源资源共享，与 FastAPI 的 ``CORSMiddleware`` 同名同参；在 pyrox 里是一个 ``Filter``。
+    用法（三种写法等价，都是对全部路由生效）：
 
-    用法：``app = App(filters=[CORSMiddleware(allow_origins=["https://x.com"])])``，或挂在单条路由上
-    ``@get("/api", filters=[CORSMiddleware(allow_origins=["*"])])``。``App(filters=[...])`` 里的裸对象
-    会自动包装为 ``Filter(obj=...)``，因此不需要自己写 ``Filter(obj=CORSMiddleware(...))``。
+    .. code-block:: python
 
-    - **预检**：``OPTIONS`` 且带 ``Access-Control-Request-Method`` 头的请求在 ``access`` 阶段直接返回
-      204 与全部 CORS 头，不进入 handler；
-    - **实际请求**：在 ``header_filter`` 阶段加 ``Access-Control-Allow-Origin``。``allow_origins``
-      不是 ``["*"]`` 时回显请求的 ``Origin`` 并加 ``Vary: Origin``；``allow_credentials=True`` 时加
-      ``Access-Control-Allow-Credentials: true``。
+        app = App(compress=True)                                   # 默认参数
+        app = App(compress=CompressionLayer(minimum_size=1024))     # 自定义
+        app = App(filters=[CompressionLayer(compresslevel=6)])       # 放在 filters 里也会被识别
 
-    ``allow_origins`` 支持 ``*``、精确的 origin（``https://x.com``）与 ``https://*.example.com`` 形式的通配符。
+    压缩在 Rust 侧完成（tower-http 的 ``CompressionLayer``）：按请求的 ``Accept-Encoding`` 协商，
+    只用 gzip；响应体小于 ``minimum_size`` 字节时不压缩。对 handler 返回的 dict、``Response``、
+    流式响应一视同仁，handler 不需要改动；已经带有 ``Content-Encoding`` 的响应不会被二次压缩。
+
+    ``compresslevel`` 是 1-9（与 Python ``gzip`` 的含义一致），引擎映射为三档：1-3 最快、4-6 默认、
+    7-9 最高压缩率。不像 Starlette 那样在 Python 里压缩整个响应体，大响应的内存占用与延迟都不受影响。
     """
 
-    def __init__(
-        self,
-        *,
-        allow_origins: Sequence[str] = (),
-        allow_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"),
-        allow_headers: Sequence[str] = (),
-        allow_credentials: bool = False,
-        max_age: int | None = 600,
-        expose_headers: Sequence[str] = (),
-    ) -> None:
-        self.allow_origins = [o.lower() for o in allow_origins]
-        self.allow_methods = [m.upper() for m in allow_methods]
-        self.allow_headers = [h.lower() for h in allow_headers]
-        self.allow_credentials = allow_credentials
-        self.max_age = max_age
-        self.expose_headers = list(expose_headers)
-        self._allow_all = "*" in self.allow_origins
-        self._wildcards = [o for o in self.allow_origins if "*" in o]
-        # 与 Starlette 一致：allow_methods 为 ["*"] 表示全部方法；allow_headers 为空表示允许全部请求头
-        # （预检时回显 Access-Control-Request-Headers）。
-        self._allow_all_methods = "*" in self.allow_methods
-        self._allow_all_headers = not self.allow_headers or "*" in self.allow_headers
+    minimum_size: int = Field(default=500, ge=0, le=65535)
+    compresslevel: int = Field(default=9, ge=1, le=9)
 
-    def origin_allowed(self, origin: str | None) -> bool:
-        """请求的 ``Origin`` 是否在 ``allow_origins`` 之内。"""
-        if not origin:
-            return False
-        origin = origin.lower()
-        if self._allow_all:
-            return True
-        if origin in self.allow_origins:
-            return True
-        # 通配符：``https://*.example.com`` 匹配 ``https://a.example.com``，不匹配 ``https://example.com``。
-        for pattern in self._wildcards:
-            prefix, _, suffix = pattern.partition("*")
-            if origin.startswith(prefix) and origin.endswith(suffix) and len(origin) > len(prefix) + len(suffix):
-                return True
-        return False
 
-    def allow_origin_value(self, origin: str | None) -> str:
-        """``Access-Control-Allow-Origin`` 的值：全部允许且不带凭据时为 ``*``，否则回显 Origin。"""
-        if self._allow_all and not self.allow_credentials:
-            return "*"
-        return origin or ""
 
-    def preflight_headers(self, req_method: str, request_headers: str | None) -> dict[str, str]:
-        """预检响应头：允许的方法、请求头与缓存时间。
+class CorsLayer(BaseModel):
+    """跨源资源共享，与 FastAPI / Starlette 的 ``CorsLayer`` 同名同参。
 
-        请求的方法或请求头不在允许列表内时不返回对应的 Allow-* 头（浏览器据此拒绝），与 Starlette 一致。
-        """
-        headers: dict[str, str] = {}
-        methods = {m.strip().upper() for m in req_method.split(",") if m.strip()}
-        if not self._allow_all_methods and not methods <= set(self.allow_methods):
-            return headers
-        # 全部方法允许时回显请求的方法（与 Starlette 一致）；否则返回配置的列表。
-        headers["Access-Control-Allow-Methods"] = ", ".join(sorted(methods)) if self._allow_all_methods else ", ".join(self.allow_methods)
-        wanted = {h.strip().lower() for h in (request_headers or "").split(",") if h.strip()}
-        if not self._allow_all_headers and not wanted <= set(self.allow_headers):
-            headers.pop("Access-Control-Allow-Methods")
-            return headers
-        headers["Access-Control-Allow-Headers"] = ", ".join(sorted(wanted)) if wanted else ", ".join(self.allow_headers)
-        if self.max_age is not None:
-            headers["Access-Control-Max-Age"] = str(self.max_age)
-        return headers
+    .. code-block:: python
 
-    async def access(self, ctx):
-        """预检请求短路：``OPTIONS`` + ``Access-Control-Request-Method`` -> 204；其他请求记下 Origin。"""
-        headers: dict[str, str] = dict(ctx["headers"])
-        origin = headers.get("origin")
-        if ctx["method"].upper() == "OPTIONS" and "access-control-request-method" in headers:
-            if not self.origin_allowed(origin):
-                return None
-            allow_origin = self.allow_origin_value(origin)
-            response_headers = {"Access-Control-Allow-Origin": allow_origin}
-            if self.allow_credentials:
-                response_headers["Access-Control-Allow-Credentials"] = "true"
-            if allow_origin != "*":
-                response_headers["Vary"] = "Origin"
-            response_headers.update(self.preflight_headers(headers["access-control-request-method"], headers.get("access-control-request-headers")))
-            return Response(status_code=204, headers=response_headers, body="")
-        # 实际请求：header_filter 阶段的 ctx 里没有请求头，把允许的 Origin 放到共享状态里。
-        if origin and self.origin_allowed(origin):
-            ctx["state"]["__cors_origin__"] = origin
-        return None
+        app = App(cors=CorsLayer(
+            allow_origins=["https://app.example.com"],
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization"],
+            allow_credentials=True,
+            max_age=3600,
+        ))
 
-    async def header_filter(self, ctx):
-        """实际请求：加 ``Access-Control-Allow-Origin`` 等响应头。"""
-        origin = ctx["state"].pop("__cors_origin__", None)
-        if origin is None:
-            return None
-        response_headers = ctx["response_headers"]
-        allow_origin = self.allow_origin_value(origin)
-        response_headers["Access-Control-Allow-Origin"] = allow_origin
-        if self.allow_credentials:
-            response_headers["Access-Control-Allow-Credentials"] = "true"
-        if allow_origin != "*":
-            # 回显 Origin 时响应因 Origin 而异，缓存需要 Vary: Origin；已有该值时不再重复。
-            existing = response_headers.get("Vary")
-            if not existing or "origin" not in [v.strip().lower() for v in existing.split(",")]:
-                response_headers["Vary"] = f"{existing}, Origin" if existing else "Origin"
-        if self.expose_headers:
-            response_headers["Access-Control-Expose-Headers"] = ", ".join(self.expose_headers)
-        return None
+    它只是配置描述符：预检（``OPTIONS``）的应答与 ``Access-Control-*`` 头的注入由 Rust 侧
+    tower-http 的 ``CorsLayer`` 完成，Python 侧不执行任何 CORS 逻辑。
+    """
+
+    allow_origins: list[str] = Field(default_factory=lambda: ["*"])
+    allow_methods: list[str] = Field(default_factory=lambda: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+    allow_headers: list[str] = Field(default_factory=list)
+    allow_credentials: bool = False
+    expose_headers: list[str] = Field(default_factory=list)
+    max_age: int | None = Field(default=None, ge=0)
+
+    @property
+    def _app_kwargs(self) -> dict[str, Any]:
+        return {"cors": self}
+
+# 旧名，保留兼容；新代码请用与 tower-http 一致的名称。
+GZipMiddleware = CompressionLayer
+CORSMiddleware = CorsLayer
+
+
 
 
 
@@ -538,6 +537,9 @@ class Upstream(BaseModel):
 
     # local 专用
     handler: Callable | None = None  # 一个 async 函数
+    # WebSocket 路由（``@app.websocket(path)``）：handler 接收 ``WebSocket`` 对象，连接升级后由引擎驱动。
+    # Rust 侧据此走 WebSocketUpgrade 而不是普通分发；不参与序列化之外的任何逻辑。
+    is_websocket: bool = False
     # 路由级依赖（``@app.get(path, dependencies=[...])``）：在 handler 的参数之前执行，返回值丢弃。
     # 由 ``Route`` 在解析时合并进来，这里保存全部依赖；不参与序列化。
     dependencies: list[DependsMarker] = Field(default_factory=list, exclude=True)
@@ -580,6 +582,16 @@ class Upstream(BaseModel):
         ``dependencies`` 是路由级依赖：在 handler 的参数之前执行，返回值丢弃，抛出异常则短路。
         """
         return cls(kind="local", handler=handler, dependencies=list(dependencies))
+
+    @classmethod
+    def websocket(cls, handler: Callable, dependencies: Sequence[DependsMarker] = ()) -> Upstream:
+        """构造一个 WebSocket Upstream（``@app.websocket(path)``）：``handler`` 接收 ``WebSocket`` 对象。
+
+        handler 用与普通 handler 相同的规则编译：``socket: WebSocket`` 参数从请求上下文取 socket，
+        路径参数、依赖与普通路由一致。引擎用 ``WebSocketUpgrade`` 升级连接后调用 handler，
+        handler 返回或抛 ``WebSocketDisconnect`` 时发送 Close 帧。
+        """
+        return cls(kind="local", handler=handler, dependencies=list(dependencies), is_websocket=True)
 
     @classmethod
     def static(cls, directory: str | Path, strip_path: str | None = None) -> Upstream:
@@ -784,6 +796,7 @@ class Route(BaseModel):
             handler=original,
             dependencies=merged,
             exception_handlers=handlers or None,
+            is_websocket=upstream.is_websocket,  # WebSocket 路由重新合并依赖时保持标记
         )
         self._attach_upstream(rebuilt)
 
@@ -1267,6 +1280,35 @@ class GatewayConfig(BaseModel):
 
     routes: list[Route] = []
     filters: list[Filter] = []  # 全局过滤器，对所有路由生效
+    # 响应压缩：``compress=True`` 用默认参数（minimum_size=500, compresslevel=9），
+    # ``compress=CompressionLayer(minimum_size=...)`` 自定义；None 时不开。压缩在 Rust 侧完成。
+    compress: CompressionLayer | bool | None = None
+    # 跨源资源共享：``App(cors=CorsLayer(...))``；None 时不开。预检与响应头由 Rust 侧 CorsLayer 完成。
+    cors: CorsLayer | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_gzip_from_filters(cls, value: Any) -> Any:
+        """``filters=[CompressionLayer(...)]``（与 FastAPI 的 ``add_middleware`` 写法对应）：它不是过滤器，
+        在字段校验之前提出来放到 ``compress`` 上，避免被当成 Filter 校验失败。"""
+        if not isinstance(value, dict) or "filters" not in value:
+            return value
+        filters = value["filters"]
+        if not isinstance(filters, list):
+            return value
+        gzip = next((f for f in filters if isinstance(f, CompressionLayer)), None)
+        if gzip is None:
+            return value
+        value = {**value, "filters": [f for f in filters if not isinstance(f, CompressionLayer)]}
+        value.setdefault("compress", gzip)
+        return value
+
+    @model_validator(mode="after")
+    def _normalize_compress(self) -> "GatewayConfig":
+        # ``True`` -> 默认的 CompressionLayer；``False`` / None -> None。Rust 侧只认 CompressionLayer 或 None。
+        if isinstance(self.compress, bool):
+            self.compress = CompressionLayer() if self.compress else None
+        return self
 
 def collect_routes(*modules_or_objs: object) -> list[Route]:
     """从模块或对象中收集所有用 ``@get`` 等装饰器声明的 handler，转为 Route 列表。
@@ -1320,8 +1362,33 @@ class App:
     需要网关能力（负载均衡、全局过滤器）时，用 ``GatewayConfig(app=app)`` 组装。
     """
 
-    def __init__(self, *, filters: list[Filter] | None = None) -> None:
-        self.filters: list[Filter] = filters or []
+    def __init__(self, *, filters: list[Filter] | None = None, compress: CompressionLayer | bool | None = None, cors: CorsLayer | None = None) -> None:
+        """``filters`` 是对全部路由生效的过滤器；``CompressionLayer`` 放在里面或直接用 ``compress`` 都可以。
+
+        ``compress=True`` 用默认参数开压缩，``compress=CompressionLayer(minimum_size=...)`` 自定义，
+        ``compress=False`` / ``None`` 不开（默认）。压缩在 Rust 侧完成，见 :class:`CompressionLayer`。
+        ``cors=CorsLayer(...)`` 开启跨源共享，预检与响应头由 Rust 侧 ``CorsLayer`` 完成。
+        """
+        self.filters: list[Filter] = []
+        # 响应压缩配置；None 时不开。``compress`` 参数与 ``filters`` 里的 CompressionLayer 二选一，同时给出时参数优先。
+        self.compress: CompressionLayer | None = None
+        if compress is True:
+            self.compress = CompressionLayer()
+        elif isinstance(compress, CompressionLayer):
+            self.compress = compress
+        # 跨源资源共享配置；None 时不开。
+        self.cors: CorsLayer | None = cors
+        for f in filters or []:
+            if isinstance(f, CompressionLayer):
+                self.compress = self.compress or f
+            elif isinstance(f, CorsLayer):
+                self.cors = self.cors or f
+            else:
+                self.filters.append(f)
+        if isinstance(compress, CompressionLayer):
+            self.compress = compress
+        elif compress:
+            self.compress = CompressionLayer()
         self._routes: list[Route] = []
         # 已注册的异常处理器：``{异常类或状态码: handler}``。注册时快照到每条已有的路由上，
         # 之后新增的路由在 _add 时带上当时的全部处理器。
@@ -1461,6 +1528,38 @@ class App:
     def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         def deco(fn):
             self._add(fn, path, ["DELETE"], filters, priority, status_code, response_model, name, dependencies)
+            return fn
+        return deco
+
+    def websocket(self, path: str, *, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
+        """注册 WebSocket 路由，对应 FastAPI 的 ``@app.websocket``。
+
+        .. code-block:: python
+
+            @app.websocket("/ws")
+            async def ws(socket: WebSocket):
+                await socket.accept()          # 可省略：握手已由引擎完成
+                while True:
+                    data = await socket.receive_text()
+                    await socket.send_text(f"echo: {data}")
+
+        handler 通过 ``socket: WebSocket`` 参数拿到连接：``receive_text`` / ``receive_bytes`` / ``receive_json``
+        与 ``send_text`` / ``send_bytes`` / ``send_json``，对端关闭连接时 ``receive_*`` 抛 ``WebSocketDisconnect``。
+        路径参数（``/ws/{room}``）、``Query`` 等参数标记与依赖都可以像普通 handler 一样声明。
+        handler 返回时引擎发送 Close 帧（1000）。``filters`` 对 WebSocket 路由不生效（没有 HTTP 响应可以改写）。
+        """
+        def deco(fn: F) -> F:
+            self._routes.append(
+                Route(
+                    path=path,
+                    methods=["GET"],
+                    filters=[],
+                    name=name,
+                    dependencies=dependencies,
+                    exception_handlers=dict(self._exception_handlers) if self._exception_handlers else None,
+                    upstream=Upstream.websocket(fn, dependencies),
+                )
+            )
             return fn
         return deco
 

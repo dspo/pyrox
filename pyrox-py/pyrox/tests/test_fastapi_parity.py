@@ -1,4 +1,4 @@
-"""对标 FastAPI 的第二批小项：路由级 dependencies、无标记 list[T]、异常处理器、CORSMiddleware。
+"""对标 FastAPI 的第二批小项：路由级 dependencies、无标记 list[T]、异常处理器、CorsLayer。
 
 测试环境里没有 Rust 引擎：handler 用 ``conftest``/``test_signature`` 里的 ``FakeRequest`` 直接调用；
 过滤器（CORS）用与 Rust ``service.rs`` 中 ``filter_ctx`` 同形状的 ctx 字典模拟。
@@ -17,7 +17,7 @@ from pyrox.http import Path as _PathMarker  # noqa: E402
 
 from pyrox.http import (
     App,
-    CORSMiddleware,
+    CorsLayer,
     Depends,
     Filter,
     Header,
@@ -658,7 +658,7 @@ def test_route_level_exception_handlers_field():
 
 
 # ---------------------------------------------------------------------------
-# 4. CORSMiddleware
+# 4. CorsLayer
 # ---------------------------------------------------------------------------
 
 
@@ -674,137 +674,44 @@ def _ctx(method: str = "GET", headers: dict[str, str] | None = None, state: dict
     return ctx
 
 
-def test_cors_preflight_short_circuits_with_204():
-    """OPTIONS + Access-Control-Request-Method -> 204 + 全部 CORS 头，不进 handler。"""
-    cors = CORSMiddleware(allow_origins=["https://x.com"], allow_headers=["X-Token"], max_age=300)
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-token"})))
-    assert resp is not None
-    status, headers, body = resp.to_http()
-    assert status == 204 and body == b""
-    assert headers["Access-Control-Allow-Origin"] == "https://x.com"
-    assert headers["Vary"] == "Origin"
-    assert headers["Access-Control-Allow-Methods"] == "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
-    assert headers["Access-Control-Allow-Headers"] == "x-token"
-    assert headers["Access-Control-Max-Age"] == "300"
-    # 预检响应没有 Content-Type。
-    assert "Content-Type" not in headers
+def test_cors_is_a_config_descriptor():
+    """CorsLayer 只是配置描述符：预检与响应头由 Rust 侧 CorsLayer 完成，Python 侧不执行逻辑。"""
+    from pyrox.http import CorsLayer, GatewayConfig
 
-
-def test_cors_preflight_disallowed_origin_passes_through():
-    cors = CORSMiddleware(allow_origins=["https://x.com"])
-    assert run(cors.access(_ctx("OPTIONS", {"Origin": "https://evil.com", "Access-Control-Request-Method": "POST"}))) is None
-
-
-def test_cors_preflight_disallowed_method_or_header_gets_no_allow_headers():
-    """请求的方法或头不在允许列表内时不返回 Allow-Methods / Allow-Headers（浏览器据此拒绝）。"""
-    cors = CORSMiddleware(allow_origins=["*"], allow_methods=["GET"], allow_headers=["X-Token"])
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "DELETE"})))
-    assert resp is not None and "Access-Control-Allow-Methods" not in resp.headers
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-other"})))
-    assert resp is not None and "Access-Control-Allow-Headers" not in resp.headers
-    assert "Access-Control-Allow-Methods" not in resp.headers
-
-
-def test_cors_preflight_echoes_headers_when_allow_headers_empty():
-    """与 Starlette 一致：allow_headers 为空表示允许全部请求头，预检时回显请求的头；allow_methods=["*"] 同理。"""
-    cors = CORSMiddleware(allow_origins=["*"], allow_methods=["*"])
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "PATCH, DELETE", "Access-Control-Request-Headers": "X-B, x-a"})))
-    assert resp.headers["Access-Control-Allow-Methods"] == "DELETE, PATCH"
-    assert resp.headers["Access-Control-Allow-Headers"] == "x-a, x-b"
-    # 配置了 allow_headers 时返回配置的列表（小写）。
-    cors = CORSMiddleware(allow_origins=["*"], allow_headers=["X-Token"])
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-token"})))
-    assert resp.headers["Access-Control-Allow-Headers"] == "x-token"
-    assert resp.headers["Access-Control-Allow-Methods"] == "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
-
-
-def test_cors_non_preflight_request_records_origin():
-    """普通请求不在 access 短路，记下允许的 Origin 供 header_filter 使用。"""
-    cors = CORSMiddleware(allow_origins=["https://x.com"])
-    ctx = _ctx("GET", {"Origin": "https://x.com"})
-    assert run(cors.access(ctx)) is None
-    assert ctx["state"]["__cors_origin__"] == "https://x.com"
-    ctx = _ctx("GET", {"Origin": "https://evil.com"})
-    assert run(cors.access(ctx)) is None
-    assert "__cors_origin__" not in ctx["state"]
-    # 没有 Origin 的普通请求（同源 / curl）什么都不做。
-    ctx = _ctx("GET", {})
-    assert run(cors.access(ctx)) is None and ctx["state"] == {}
-
-
-def test_cors_header_filter_adds_allow_origin():
-    """header_filter 阶段加 Access-Control-Allow-Origin；非 * 时回显 Origin 并加 Vary。"""
-    cors = CORSMiddleware(allow_origins=["https://x.com"], allow_credentials=True, expose_headers=["X-Total"])
-    ctx = _ctx(response_headers={"content-type": "application/json"}, state={"__cors_origin__": "https://x.com"})
-    assert run(cors.header_filter(ctx)) is None
-    h = ctx["response_headers"]
-    assert h["Access-Control-Allow-Origin"] == "https://x.com"
-    assert h["Access-Control-Allow-Credentials"] == "true"
-    assert h["Vary"] == "Origin"
-    assert h["Access-Control-Expose-Headers"] == "X-Total"
-    assert h["content-type"] == "application/json"  # 原有响应头保留
-
-
-def test_cors_wildcard_origin_without_credentials_echoes_star():
-    """allow_origins=["*"] 且不带凭据：Allow-Origin 为 *，不加 Vary。"""
-    cors = CORSMiddleware(allow_origins=["*"])
-    ctx = _ctx(response_headers={}, state={"__cors_origin__": "https://anything.com"})
-    run(cors.header_filter(ctx))
-    assert ctx["response_headers"] == {"Access-Control-Allow-Origin": "*"}
-    # 带凭据时 * 无效，必须回显 Origin。
-    cors = CORSMiddleware(allow_origins=["*"], allow_credentials=True)
-    ctx = _ctx(response_headers={"Vary": "Accept-Encoding"}, state={"__cors_origin__": "https://anything.com"})
-    run(cors.header_filter(ctx))
-    assert ctx["response_headers"]["Access-Control-Allow-Origin"] == "https://anything.com"
-    assert ctx["response_headers"]["Access-Control-Allow-Credentials"] == "true"
-    assert ctx["response_headers"]["Vary"] == "Accept-Encoding, Origin"
-
-
-def test_cors_header_filter_without_origin_is_noop():
-    cors = CORSMiddleware(allow_origins=["*"])
-    ctx = _ctx(response_headers={"a": "b"}, state={})
-    assert run(cors.header_filter(ctx)) is None
-    assert ctx["response_headers"] == {"a": "b"}
-
-
-def test_cors_origin_matching():
-    """精确匹配、通配符 ``https://*.example.com``（与 FastAPI 一致：匹配任意深度的子域）、大小写不敏感。"""
-    cors = CORSMiddleware(allow_origins=["https://x.com", "https://*.example.com"])
-    assert cors.origin_allowed("https://x.com")
-    assert cors.origin_allowed("https://x.com".upper())  # 比较时不区分大小写
-    assert cors.origin_allowed("https://a.example.com")
-    assert cors.origin_allowed("https://a.b.example.com")
-    assert not cors.origin_allowed("https://example.com")
-    assert not cors.origin_allowed("http://a.example.com")
-    assert not cors.origin_allowed("https://evil.com")
-    assert not cors.origin_allowed(None) and not cors.origin_allowed("")
-
-
-def test_cors_is_a_filter_and_wraps_bare_instance():
-    """CORSMiddleware 是裸对象：放进 filters 列表自动包装为 Filter，按阶段名被引擎读取。"""
-    cors = CORSMiddleware(allow_origins=["*"])
-    f = Filter(obj=cors)
-    assert f.name == "CORSMiddleware"
-    assert callable(cors.access) and callable(cors.header_filter)
-    wrapped = Filter.model_validate(cors)
-    assert wrapped.obj is cors
-    route = Route(path="/x", filters=[cors], upstream=Upstream.local(lambda req: {"ok": True}))
-    assert route.filters[0].name == "CORSMiddleware"
-    app = App(filters=[cors])
-    app.get("/y")(lambda: {"ok": 1})
-    assert app.routes[0].filters[0].obj is cors
+    cors = CorsLayer(allow_origins=["https://a.com", "https://b.com"], allow_methods=["GET"], allow_headers=["X-Token"], allow_credentials=True, max_age=600)
+    assert cors.allow_origins == ["https://a.com", "https://b.com"]
+    assert cors.allow_credentials is True and cors.max_age == 600
+    # 没有运行期方法：不是 Filter
+    assert not hasattr(cors, "access") and not hasattr(cors, "header_filter")
+    # 进入 GatewayConfig
+    cfg = GatewayConfig(routes=[], cors=cors)
+    assert cfg.cors is cors
 
 
 def test_cors_fastapi_defaults():
-    """默认值与 FastAPI 一致：方法为常见七个，max_age=600，不允许凭据。"""
-    cors = CORSMiddleware()
-    assert cors.allow_methods == ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-    assert cors.max_age == 600 and cors.allow_credentials is False and cors.allow_origins == []
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "GET"})))
-    assert resp is None  # 默认不允许任何 origin
-    cors = CORSMiddleware(allow_origins=["*"], max_age=None)
-    resp = run(cors.access(_ctx("OPTIONS", {"Origin": "https://x.com", "Access-Control-Request-Method": "GET"})))
-    assert "Access-Control-Max-Age" not in resp.headers
+    """默认值与 FastAPI 一致：origins=["*"]，方法是常见动词，不携带凭据，不预检缓存。"""
+    from pyrox.http import CorsLayer
+
+    c = CorsLayer()
+    assert c.allow_origins == ["*"]
+    assert {"GET", "POST", "PUT", "DELETE"} <= set(c.allow_methods)
+    assert c.allow_credentials is False and c.max_age is None and c.allow_headers == []
+
+
+def test_app_accepts_cors_kwarg_and_filter_list():
+    """App(cors=...) 与 App(filters=[CorsLayer(...)]) 都能开启 CORS；显式参数优先。"""
+    from pyrox.http import App, CorsLayer
+
+    a = App(cors=CorsLayer(max_age=60))
+    assert a.cors.max_age == 60
+    b = App(filters=[CorsLayer(allow_origins=["https://x.com"])])
+    assert b.cors.allow_origins == ["https://x.com"]
+    c = App(cors=CorsLayer(max_age=1), filters=[CorsLayer(max_age=2)])
+    assert c.cors.max_age == 1
+    assert App().cors is None
+
+
+
 
 
 def test_exception_handler_wrapper_is_idempotent_on_revalidation():

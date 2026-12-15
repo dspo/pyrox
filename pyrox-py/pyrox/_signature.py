@@ -37,6 +37,7 @@ __all__ = [
     "MissingParameter",
     "SignatureError",
     "HTTPException", "HTTPError",
+    "WebSocketDisconnect",
 ]
 
 # ---------------------------------------------------------------------------
@@ -88,6 +89,16 @@ class Request:
         cookies: dict[str, str]           # 解析后的 Cookie
         body: BodyProxy                 # 按需读取：await body.json() / await body.form() / await body.bytes()
 
+    def is_disconnected(self) -> bool:  # noqa: D102 - 存根，运行期由引擎提供
+        """客户端是否已经断开连接；True 时应停止处理并尽快返回（与 Starlette 的 ``Request.is_disconnected`` 同名）。
+
+        与 Starlette 一样是同步方法（不 ``await``）。引擎的实现基于请求体流的状态：客户端在请求体
+        **尚未读完**时断开，读取请求体会失败，此后 ``is_disconnected()`` 返回 True；请求体已经读完
+        （例如调用过 ``await req.body.json()``）之后连接状态不再可观测，一直返回 False。需要可靠的
+        断开检测时，把长循环放在流式响应里（``StreamingResponse`` 的迭代器在断开时被引擎关闭）。
+        """
+        return False
+
 
 
 
@@ -98,12 +109,14 @@ class ParameterError(Exception):
 class HTTPException(ParameterError):
     """依赖或过滤器主动以某个状态码结束请求，例如未登录时 401。
 
-    ``detail`` 可以是字符串，也可以是要原样返回 JSON 的字典。
+    ``detail`` 可以是字符串，也可以是要原样返回 JSON 的字典。``headers`` 是随响应发出的
+    请求头（与 FastAPI 同名同形），例如 401 时带上 ``{"WWW-Authenticate": "Bearer"}``。
     """
 
-    def __init__(self, status_code: int, detail: Any = None) -> None:
+    def __init__(self, status_code: int, detail: Any = None, headers: Mapping[str, str] | None = None) -> None:
         self.status_code = status_code
         self.detail = detail if detail is not None else http_status_phrase(status_code)
+        self.headers: dict[str, str] | None = dict(headers) if headers else None
         super().__init__(str(self.detail))
 
 
@@ -163,6 +176,19 @@ class MissingParameter(ParameterError):
 
 class SignatureError(TypeError):
     """handler 的签名无法编译：在加载期抛出，让配置在启动时即失败。"""
+
+
+class WebSocketDisconnect(Exception):
+    """WebSocket 连接已经关闭：``socket.receive_*()`` 在对端关闭连接时抛出，与 FastAPI / Starlette 同名。
+
+    ``code`` 是对端 Close 帧中的状态码（正常关闭为 1000），对端直接断开而未发送 Close 帧时为 None。
+    在 ``@app.websocket`` 的 handler 里捕获它可以做清理；不捕获时引擎把它当作正常结束。
+    """
+
+    def __init__(self, code: int | None = 1000, reason: str | None = None) -> None:
+        self.code = code
+        self.reason = reason
+        super().__init__(f"WebSocket disconnected (code={code})")
 
 
 
@@ -400,8 +426,31 @@ def _split_header_values(values: Any) -> list[str] | None:
     return out
 
 
+def _lookup_file(files: Any, key: str, multi: bool) -> Any:
+    """从 ``req.body.multipart()`` 的 ``files`` 字典按字段名取文件。
+
+    引擎对同名字段保留全部文件时 ``files[key]`` 是 ``list[UploadFile]``：单文件注解取第一个，
+    ``list[UploadFile]`` 注解取全部。引擎只保留第一个同名文件时 ``files[key]`` 是单个 ``UploadFile``：
+    单文件注解原样返回；``list[UploadFile]`` 注解无法得到被丢弃的其他文件，抛 ``NotImplementedError``。
+    """
+    value = files.get(key)
+    if isinstance(value, list):
+        return value if multi else (value[0] if value else None)
+    if multi and value is not None:
+        raise NotImplementedError(
+            f"参数 {key!r} 注解为 list[UploadFile]，但引擎的 multipart() 对同名字段只保留第一个文件；"
+            "多文件上传需要引擎支持（见 RFC 7.4 待办）"
+        )
+    return value
+
+
 def _step_param(name: str, target: Any, has_default: bool, default: Any, marker: ParamMarker | None = None) -> Extractor:
-    """按参数标记的来源取值：query / path / header / cookie / body。没有标记时合并 path 与 query。"""
+    """按参数标记的来源取值：query / path / header / cookie / body。没有标记时合并 path 与 query。
+
+    标记带 ``default_factory`` 时（``Query(default_factory=list)``），参数缺失的默认值在每次调用时
+    由工厂新建，避免可变默认值在请求之间共享。
+    """
+    factory = marker.default_factory if marker is not None and marker.default_factory is not None else None
     source = marker.source if marker else "path_query"
     key = marker.alias if marker and marker.alias else name
     # Header 没有给 alias 时参数名中的下划线转为连字符（与 FastAPI 的 convert_underscores 一致）：
@@ -413,6 +462,8 @@ def _step_param(name: str, target: Any, has_default: bool, default: Any, marker:
     multi = source == "query" and _sequence_origin(target) is not None
     # 多值请求头：注解为 list[T] 且来源是 header 时，取同名头的全部值，并拆开逗号分隔的列表。
     multi_header = source == "header" and _sequence_origin(target) is not None
+    # 多文件上传：注解为 ``list[UploadFile]`` 且来源是 file 时，取 ``files[key]`` 中的全部文件。
+    multi_file = source == "file" and _sequence_origin(target) is list
 
     def lookup(req: Any, context: dict[str, Any]) -> Any:
         if multi:
@@ -432,7 +483,7 @@ def _step_param(name: str, target: Any, has_default: bool, default: Any, marker:
         if source == "form":
             return context["__form__"][0].get(key)
         if source == "file":
-            return context["__form__"][1].get(key)
+            return _lookup_file(context["__form__"][1], key, multi_file)
         # 没有标记：先查路径参数，再查查询参数。
         raw = req.path_params.get(name)
         return raw if raw is not None else req.query.get(name)
@@ -444,6 +495,14 @@ def _step_param(name: str, target: Any, has_default: bool, default: Any, marker:
             return marker.validate(name, value)  # File 的 adapter 为 None，validate 原样返回
         return _convert(name, raw, target)
 
+    if factory is not None:
+        async def extract_with_factory(req: Any, context: dict[str, Any]) -> Any:
+            raw = lookup(req, context)
+            if raw is None:
+                return factory()
+            return finish(raw)
+
+        return _SharedSourceStep(extract_with_factory, source) if source in ("body", "form", "file") else extract_with_factory
     if has_default:
         async def extract(req: Any, context: dict[str, Any]) -> Any:
             raw = lookup(req, context)
@@ -576,6 +635,28 @@ def _is_response(annotation: Any) -> bool:
     return getattr(annotation, "__name__", None) == "Response"
 
 
+def _is_websocket(annotation: Any) -> bool:
+    """注解是 :class:`pyrox.http.WebSocket`，或名称为 ``WebSocket`` 的未解析字符串注解。"""
+    from pyrox.http import WebSocket
+
+    if annotation is WebSocket:
+        return True
+    if isinstance(annotation, str):
+        return annotation.strip() == "WebSocket"
+    return getattr(annotation, "__name__", None) == "WebSocket"
+
+
+def _step_websocket() -> Extractor:
+    """注入 WebSocket 对象：引擎在调用 handler 之前把它放进请求上下文的 ``__websocket__`` 键。"""
+    async def extract(req: Any, context: dict[str, Any]) -> Any:
+        socket = context.get("__websocket__")
+        if socket is None:
+            raise RuntimeError("WebSocket 对象不存在：``socket: WebSocket`` 参数只能用于 @app.websocket 路由的 handler")
+        return socket
+
+    return extract
+
+
 def _is_body(annotation: Any) -> bool:
     """Pydantic 模型作为请求体；``Response`` 也继承 BaseModel，但它是注入的响应对象，不算请求体。"""
     return isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel) and not _is_response(annotation)
@@ -625,6 +706,8 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
                 marker = meta
                 break
     if marker is not None:
+        if marker.default_factory is not None and not callable(marker.default_factory):
+            raise SignatureError(f"default_factory of parameter {name!r} in handler {fn_name!r} must be callable")
         target = annotation if annotation is not _EMPTY else None
         marker.bind(target)
         return _step_param(name, target, has_default, default, marker)
@@ -640,6 +723,10 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
     # 2c. BackgroundTasks 注入：响应发出后执行的任务。
     if _is_background_tasks(annotation):
         return _step_background()
+
+    # 2d. WebSocket 注入：``@app.websocket`` 的 handler 从请求上下文取 socket。
+    if _is_websocket(annotation):
+        return _step_websocket()
 
     # 2b. Response 对象注入：handler 设置响应头与状态码，返回字典时合并。
     if _is_response(annotation):
@@ -971,7 +1058,8 @@ def error_response(exc: BaseException) -> "Response":
     """
     if isinstance(exc, HTTPException):
         body = exc.detail if isinstance(exc.detail, dict) else {"error": "http_error", "detail": str(exc.detail)}
-        return JSONResponse(body, status_code=exc.status_code)
+        # headers 原样带到响应上：401 的 WWW-Authenticate、405 的 Allow 等。
+        return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
     if isinstance(exc, ValidationError):
         return JSONResponse({"error": "validation_error", "detail": exc.errors}, status_code=422)
     if isinstance(exc, InvalidParameter):

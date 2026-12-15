@@ -23,6 +23,8 @@ struct BodyInner {
     pending: tokio::sync::Mutex<Option<axum::body::Body>>,
     /// 读取后的原始字节。
     bytes: std::sync::OnceLock<Vec<u8>>,
+    /// 读取请求体时连接已断开（客户端在请求体传完之前关闭）。供 ``Request.is_disconnected()`` 读取。
+    disconnected: std::sync::atomic::AtomicBool,
 }
 
 impl BodyInner {
@@ -37,12 +39,21 @@ impl BodyInner {
             return Ok(b.clone());
         }
         let body = pending.take().ok_or_else(|| "请求体已经被消费".to_string())?;
-        let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024)
-            .await
-            .map_err(|e| format!("读取请求体失败: {e}"))?
-            .to_vec();
+        let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+            Ok(b) => b.to_vec(),
+            // 读到一半失败几乎总是客户端断开：记下状态，让 is_disconnected() 能报告。
+            Err(e) => {
+                self.disconnected.store(true, std::sync::atomic::Ordering::Release);
+                return Err(format!("读取请求体失败: {e}"));
+            }
+        };
         let _ = self.bytes.set(bytes.clone());
         Ok(bytes)
+    }
+
+    /// 客户端是否在请求体传完之前断开。请求体正常读完之后连接状态不再可观测，此时为 False。
+    fn is_disconnected(&self) -> bool {
+        self.disconnected.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -106,7 +117,9 @@ impl Body {
                 let content_type = part.content_type().map(|s| s.to_string());
                 let data = part.bytes().await.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
                 if file_name.is_some() {
-                    files.push((name.clone(), UploadFile { filename: file_name.unwrap_or_default(), content_type, size: data.len() as u64, data: data.to_vec() }));
+                    let upload = UploadFile::from_part(file_name.unwrap_or_default(), content_type, data.to_vec())
+                        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("保存上传内容失败: {e}")))?;
+                    files.push((name.clone(), upload));
                 } else {
                     fields.entry(name).or_insert_with(|| String::from_utf8_lossy(&data).into_owned());
                 }
@@ -142,13 +155,89 @@ impl Body {
     }
 }
 
-/// multipart/form-data 中的一个文件部分。
+/// multipart/form-data 中的一个文件部分，与 FastAPI 的 ``UploadFile`` 对应。
+///
+/// 内容是 spooled 的：小于 ``PYROX_UPLOAD_MAX_MEMORY``（默认 1 MiB）时放在内存，超过则写入临时文件，
+/// 大文件上传不会占等量内存。临时文件随对象 drop 自动删除。读取位置由 ``seek`` 控制，
+/// ``read`` 是异步的（``await file.read()``），与 FastAPI 一致。
 #[pyclass]
 pub struct UploadFile {
     filename: String,
     content_type: Option<String>,
-    size: u64,
-    data: Vec<u8>,
+    size: std::sync::atomic::AtomicU64,
+    store: std::sync::Mutex<Spooled>,
+    /// 当前的读写位置。
+    pos: std::sync::Mutex<u64>,
+}
+
+/// 内存或临时文件中的内容。
+enum Spooled {
+    Mem(Vec<u8>),
+    File(tempfile::NamedTempFile),
+}
+
+impl Spooled {
+    /// 把内存内容写入临时文件（超过阈值时调用）。
+    fn spill(&mut self) -> std::io::Result<()> {
+        if let Spooled::Mem(data) = self {
+            let mut f = tempfile::NamedTempFile::new()?;
+            std::io::Write::write_all(&mut f, data)?;
+            *self = Spooled::File(f);
+        }
+        Ok(())
+    }
+
+    /// 从 ``pos`` 开始读 ``len`` 字节到 ``buf``，返回实际读取的字节数。
+    fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Spooled::Mem(data) => {
+                let start = (pos as usize).min(data.len());
+                let n = buf.len().min(data.len() - start);
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
+            Spooled::File(f) => {
+                use std::io::{Read, Seek, SeekFrom};
+                f.seek(SeekFrom::Start(pos))?;
+                f.read(buf)
+            }
+        }
+    }
+
+    /// 从 ``pos`` 开始写入，返回写入后的位置。
+    fn write_at(&mut self, pos: u64, data: &[u8]) -> std::io::Result<u64> {
+        match self {
+            Spooled::Mem(vec) => {
+                let start = pos as usize;
+                if start + data.len() > vec.len() {
+                    vec.resize(start + data.len(), 0);
+                }
+                vec[start..start + data.len()].copy_from_slice(data);
+                Ok(pos + data.len() as u64)
+            }
+            Spooled::File(f) => {
+                use std::io::{Seek, SeekFrom, Write};
+                f.seek(SeekFrom::Start(pos))?;
+                f.write_all(data)?;
+                Ok(pos + data.len() as u64)
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Spooled::Mem(v) => v.len() as u64,
+            Spooled::File(f) => f.as_file().metadata().map(|m| m.len()).unwrap_or(0),
+        }
+    }
+}
+
+/// 超过这个大小的上传内容写入临时文件；环境变量 ``PYROX_UPLOAD_MAX_MEMORY`` 指定字节数。
+fn upload_memory_limit() -> usize {
+    std::env::var("PYROX_UPLOAD_MAX_MEMORY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024 * 1024)
 }
 
 #[pymethods]
@@ -168,12 +257,89 @@ impl UploadFile {
     /// 文件内容的字节数。
     #[getter]
     pub fn size(&self) -> u64 {
-        self.size
+        self.size.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// 文件内容，返回 bytes。
-    pub fn read(&self) -> &[u8] {
-        &self.data
+    /// 读取最多 ``size`` 字节（``-1`` 读到末尾），返回 bytes。``await file.read()``。
+    #[pyo3(signature = (size = -1))]
+    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyAny>> {
+        // 返回已完成的 asyncio Future：handler 在事件循环线程上 await 它，接口与 FastAPI 一致。
+        let value = self.read_sync(size).map_err(pyo3::exceptions::PyIOError::new_err)?;
+        let fut = py.import("asyncio")?.call_method0("get_running_loop")?.call_method0("create_future")?;
+        fut.call_method1("set_result", (pyo3::types::PyBytes::new(py, &value),))?;
+        Ok(fut)
+    }
+
+    /// 读取全部内容（从当前位置到末尾），同步的便捷方法。
+    pub fn read_all(&self) -> Vec<u8> {
+        self.read_sync(-1).unwrap_or_default()
+    }
+
+    /// 写入数据，返回写入后的位置。``await file.write(b"...")``。
+    fn write<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
+        let n = self.write_sync(&data).map_err(pyo3::exceptions::PyIOError::new_err)?;
+        let fut = py.import("asyncio")?.call_method0("get_running_loop")?.call_method0("create_future")?;
+        fut.call_method1("set_result", (pyo3::types::PyInt::new(py, n),))?;
+        Ok(fut)
+    }
+
+    /// 移动读写位置：``whence=0`` 开头、``1`` 当前、``2`` 末尾，返回新位置。
+    #[pyo3(signature = (offset, whence = 0))]
+    fn seek(&self, offset: i64, whence: i64) -> PyResult<u64> {
+        let mut pos = self.pos.lock().map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("UploadFile 锁中毒"))?;
+        let base = match whence {
+            0 => 0,
+            1 => *pos as i64,
+            2 => self.size.load(std::sync::atomic::Ordering::Relaxed) as i64,
+            _ => return Err(pyo3::exceptions::PyValueError::new_err("whence 必须是 0、1 或 2")),
+        };
+        let new = base + offset;
+        if new < 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err("negative seek position"));
+        }
+        *pos = new as u64;
+        Ok(*pos)
+    }
+}
+
+impl UploadFile {
+    /// 从 multipart 的一个部分构造：按阈值决定放内存还是临时文件。
+    pub fn from_part(filename: String, content_type: Option<String>, data: Vec<u8>) -> std::io::Result<Self> {
+        let store = if data.len() > upload_memory_limit() {
+            let mut store = Spooled::Mem(data);
+            store.spill()?;
+            store
+        } else {
+            Spooled::Mem(data)
+        };
+        let size = store.len();
+        Ok(UploadFile { filename, content_type, size: std::sync::atomic::AtomicU64::new(size), store: std::sync::Mutex::new(store), pos: std::sync::Mutex::new(0) })
+    }
+
+    fn read_sync(&self, size: i64) -> std::io::Result<Vec<u8>> {
+        let mut store = self.store.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let mut pos = self.pos.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let remaining = self.size.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(*pos);
+        let n = if size < 0 { remaining as usize } else { (size as usize).min(remaining as usize) };
+        let mut buf = vec![0u8; n];
+        let read = store.read_at(*pos, &mut buf)?;
+        buf.truncate(read);
+        *pos += read as u64;
+        Ok(buf)
+    }
+
+    fn write_sync(&self, data: &[u8]) -> std::io::Result<u64> {
+        let mut store = self.store.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let mut pos = self.pos.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let new_pos = store.write_at(*pos, data)?;
+        *pos = new_pos;
+        if new_pos > self.size.load(std::sync::atomic::Ordering::Relaxed) {
+            self.size.store(new_pos, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.size.load(std::sync::atomic::Ordering::Relaxed) > upload_memory_limit() as u64 {
+            store.spill()?;
+        }
+        Ok(new_pos)
     }
 }
 
@@ -214,7 +380,10 @@ impl BodyStream {
                         match body.frame().await {
                             Some(Ok(frame)) if frame.is_data() => Some(frame.into_data().unwrap_or_default().to_vec()),
                             Some(Ok(_)) => Some(Vec::new()),
-                            Some(Err(e)) => return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
+                            Some(Err(e)) => {
+                                inner.disconnected.store(true, std::sync::atomic::Ordering::Release);
+                                return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string()));
+                            }
                             None => None,
                         }
                     }
@@ -323,6 +492,8 @@ pub struct Request {
     /// 由路由器提取的路径参数，例如 /users/{id} 中的 id。
     path_params: HashMap<String, String>,
     body: Py<Body>,
+    /// 与 ``body`` 共享的请求体状态，``is_disconnected()`` 据此读取断开标志，不经过 Python。
+    body_inner: std::sync::Arc<BodyInner>,
     /// 请求的 scheme；明文 HTTP/1.1 的 URI 没有它，此时为 None（按 http 处理）。
     scheme: Option<String>,
 }
@@ -359,7 +530,8 @@ impl Request {
             .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
             .filter(|s| !s.is_empty());
         let content_type = parts.headers.get(hyper::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let body = Py::new(py, Body { inner: std::sync::Arc::new(BodyInner { pending: Mutex::new(Some(body)), bytes: std::sync::OnceLock::new() }), content_type })?;
+        let body_inner = std::sync::Arc::new(BodyInner { pending: Mutex::new(Some(body)), bytes: std::sync::OnceLock::new(), disconnected: std::sync::atomic::AtomicBool::new(false) });
+        let body = Py::new(py, Body { inner: body_inner.clone(), content_type })?;
         Ok(Request {
             method: parts.method.as_str().to_string(),
             path: path.to_string(),
@@ -371,6 +543,7 @@ impl Request {
             headers: parts.headers.clone(),
             path_params,
             body,
+            body_inner,
             scheme,
         })
     }
@@ -493,6 +666,14 @@ impl Request {
     pub fn content_type(&self) -> Option<&str> {
         self.headers.get(hyper::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
     }
+
+    /// 客户端是否已经断开连接（与 Starlette 的 ``Request.is_disconnected`` 同名，同步方法）。
+    ///
+    /// 基于请求体流的状态：客户端在请求体**尚未传完**时断开，读取请求体会失败，此后返回 True。
+    /// 请求体已经读完（例如 ``await req.body.json()``）之后连接状态不再可观测，一直返回 False。
+    pub fn is_disconnected(&self) -> bool {
+        self.body_inner.is_disconnected()
+    }
 }
 
 /// 解析 Cookie 头：``a=1; b=2``，名字与值都去掉首尾空白，值两端的引号去掉。
@@ -549,6 +730,42 @@ pub fn parse_form<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, PyD
         }
     }
     Ok(out)
+}
+
+/// 客户端在请求体传完之前断开：读取失败后 ``is_disconnected()`` 为 True；正常读完之后为 False。
+#[cfg(test)]
+mod disconnect_tests {
+    use super::BodyInner;
+    use std::sync::atomic::AtomicBool;
+
+    fn inner(body: axum::body::Body) -> BodyInner {
+        BodyInner { pending: tokio::sync::Mutex::new(Some(body)), bytes: std::sync::OnceLock::new(), disconnected: AtomicBool::new(false) }
+    }
+
+    /// 一个立刻报错的请求体流，模拟连接被客户端关闭。
+    fn broken_body() -> axum::body::Body {
+        axum::body::Body::from_stream(futures_util::stream::poll_fn(|_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
+            std::task::Poll::Ready(Some(Err(std::io::Error::other("connection reset"))))
+        }))
+    }
+
+    #[tokio::test]
+    async fn read_failure_marks_disconnected() {
+        let inner = inner(broken_body());
+        assert!(!inner.is_disconnected());
+        assert!(inner.read().await.is_err());
+        assert!(inner.is_disconnected());
+    }
+
+    #[tokio::test]
+    async fn successful_read_keeps_connected() {
+        let inner = inner(axum::body::Body::from("hello"));
+        assert_eq!(inner.read().await.unwrap(), b"hello");
+        assert!(!inner.is_disconnected());
+        // 重复读取返回缓存的字节，不会因为请求体已消费而误报断开。
+        assert_eq!(inner.read().await.unwrap(), b"hello");
+        assert!(!inner.is_disconnected());
+    }
 }
 
 #[cfg(test)]

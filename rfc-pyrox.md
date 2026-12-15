@@ -181,7 +181,7 @@ pyrox 对 Axum 而言是一个 handler。Axum 负责 HTTP 解析与 Tower Servic
 
 `rewrite` 与 `access` 阶段的过滤器返回 `Response` 时，请求立即以该响应结束，后续阶段不再执行；其余阶段返回值被忽略。需要提前结束时不要抛异常，直接返回响应。`header_filter` 在 `ctx["response_headers"]` 上增删响应头（`ctx["response_status"]` 是状态码），返回 `None` 或返回 `ctx` 都可以。过滤链上有 `access` 阶段的过滤器时，路由会补注册 `OPTIONS` 方法，让 CORS 预检（`OPTIONS` + `Access-Control-Request-Method`）能到达过滤器，而不是在路由匹配时就被 Axum 以 405 拒绝。
 
-内置过滤器 `pyrox.http.CORSMiddleware` 与 FastAPI 的同名同参（`allow_origins`、`allow_methods`、`allow_headers`、`allow_credentials`、`max_age`、`expose_headers`），实现为 Python 过滤器：预检请求在 `access` 阶段短路为 204 加全部 CORS 头；实际请求在 `header_filter` 阶段加 `Access-Control-Allow-Origin`（非 `*` 或带凭据时回显 `Origin` 并加 `Vary: Origin`）、`Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。`allow_origins` 支持 `*`、精确 origin 与 `https://*.example.com` 形式的通配符；`allow_methods=["*"]` 与空的 `allow_headers` 表示全部允许。
+内置过滤器 `pyrox.http.CorsLayer` 与 FastAPI 的同名同参（`allow_origins`、`allow_methods`、`allow_headers`、`allow_credentials`、`max_age`、`expose_headers`），实现为 Python 过滤器：预检请求在 `access` 阶段短路为 204 加全部 CORS 头；实际请求在 `header_filter` 阶段加 `Access-Control-Allow-Origin`（非 `*` 或带凭据时回显 `Origin` 并加 `Vary: Origin`）、`Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。`allow_origins` 支持 `*`、精确 origin 与 `https://*.example.com` 形式的通配符；`allow_methods=["*"]` 与空的 `allow_headers` 表示全部允许。
 
 #### 作用域
 
@@ -264,6 +264,16 @@ Python 侧按开发者正在做什么分包，而不是按实现机制：
 引擎依赖的符号路径由 `pyrox/tests/test_contract.py` 固定，改名必须同步修改 `pyrox-core` 的 `service.rs` 与 `config.rs`。
 
 Python 最低版本为 3.14：泛型 TypedDict（PEP 695）需要它，`#[derive(PyTypedDict)]` 生成的泛型结构体依赖这一语法。
+
+#### Rust 与 Python 的分工原则
+
+一个能力放在 Rust 侧还是 Python 侧，按三条判断：
+
+1. **Rust 生态有现成的轮子，且 Python 侧有性能或内存劣势** → 从 Rust 暴露。例：HTTP 解析、multipart 解析（`multer`）、压缩（`tower-http` 的 `CompressionLayer`）、WebSocket（Axum 的 `WebSocketUpgrade`）、流式响应体（`Body::from_stream`）。这些是 I/O 或 CPU 密集的操作，Python 做会拖慢事件循环或占用等量内存。
+2. **需要先自己写一副 Rust 轮子才能暴露** → pure Python。例：`UploadFile` 的 spooled 存储——Python 标准库的 `SpooledTemporaryFile` 已经是成熟实现，Rust 侧重新实现一套（临时文件、位置指针、锁）只多出维护成本，性能差异可以忽略。`jsonable_encoder` 的类型规范化同理：serde 不认识 Python 的 `datetime`/`UUID`，Rust 侧没有可借的轮子，Python 递归是唯一选择。
+3. **从 Rust 暴露但没有性能、内存、API 设计上的优势** → pure Python。例：`CorsLayer` 是头注入与预检判断，每请求几十微秒，Python `Filter` 足够，且与 pyrox 的过滤器模型一致；Rust 侧 `tower-http` 的 `CorsLayer` 配置繁琐，API 设计上反而不如 Python。
+
+判断标准是**开发者写 handler 时的体验**：Rust 暴露的对象（`Request`、`UploadFile`、`WebSocket`）在 Python 侧的接口必须与 FastAPI 同名同形，`await read()`、`await receive_text()` 这样的写法不能因为实现语言而变。
 
 SDK 以独立包的形式发布（`import myapp_sdk`），不重导出到 `pyrox.<name>`。PEP 420 namespace package 需要 `pyrox` 变成 namespace 包，而该名字在 PyPI 上已被无关包占用，改动大而收益小；独立包的形态也更利于单独分发。
 
@@ -685,7 +695,7 @@ async def update_quota(
 
 #### 已完成的对齐项
 
-- 路由级 `dependencies`、`@app.exception_handler`、无标记的 `list[T]` 查询参数、`CORSMiddleware`、装饰器语法糖、`BackgroundTasks`。
+- 路由级 `dependencies`、`@app.exception_handler`、无标记的 `list[T]` 查询参数、`CorsLayer`、装饰器语法糖、`BackgroundTasks`。
 - 第三批小项：多值请求头（`Headers.get_list` / `multi_items`、`Header()` 的 `list[str]`、下划线转连字符）、`Response.set_cookie` / `delete_cookie`（引擎接受 `list[tuple]` 形式的响应头）、`JSONResponse(media_type=...)`、`app.mount` + `StaticFiles`。
 
 

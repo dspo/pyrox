@@ -319,8 +319,9 @@ impl PyroxService {
 
 
 /// 参数绑定失败时，由 pyrox._signature.error_response 生成 400 或 422 的响应；其他异常按 500 处理。
+/// ``HTTPException(headers=...)`` 给出的响应头（例如 401 的 ``WWW-Authenticate``）一并带上。
 fn parameter_error_response(err: &PyErr) -> Response<Body> {
-    let mapped = Python::attach(|py| -> PyResult<Option<(u16, Vec<u8>)>> {
+    let mapped = Python::attach(|py| -> PyResult<Option<(u16, Vec<(String, String)>, Vec<u8>)>> {
         // 引擎与 Python 的契约：pyrox._signature 暴露 ParameterError 与 error_response。
         let sig = py.import("pyrox._signature")?;
         let base = sig.getattr("ParameterError")?;
@@ -331,15 +332,25 @@ fn parameter_error_response(err: &PyErr) -> Response<Body> {
         let resp = sig.call_method1("error_response", (err.clone_ref(py),))?;
         let triple = resp.call_method0("to_http")?;
         let status: i64 = triple.get_item(0)?.extract()?;
+        let headers = response_headers(&triple.get_item(1)?)?;
         let body: Vec<u8> = triple.get_item(2)?.extract()?;
-        Ok(Some((status as u16, body)))
+        Ok(Some((status as u16, headers, body)))
     });
     match mapped {
-        Ok(Some((status, body))) => Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(Body::from(body))
-            .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "无效的参数错误响应")),
+        Ok(Some((status, headers, body))) => {
+            let mut builder = Response::builder().status(status);
+            // to_http() 已给出 Content-Type；没有时补上。
+            let has_content_type = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+            for (k, v) in &headers {
+                if let (Ok(name), Ok(val)) = (k.parse::<hyper::http::HeaderName>(), v.parse::<HeaderValue>()) {
+                    builder = builder.header(name, val);
+                }
+            }
+            if !has_content_type {
+                builder = builder.header(header::CONTENT_TYPE, "application/json; charset=utf-8");
+            }
+            builder.body(Body::from(body)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "无效的参数错误响应"))
+        }
         _ => plain(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
@@ -947,6 +958,22 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
                 None => vec![path.to_string()],
             };
             let methods: Vec<axum::http::Method> = route.methods.iter().cloned().collect();
+            // WebSocket 路由（``@app.websocket(path)``）：唯一的本地 upstream 标记为 websocket 时，用
+            // WebSocketUpgrade 提取器升级连接，交给 handle_ws 驱动 Python handler，不走 dispatch 的过滤器与分发路径。
+            if let Some(local) = websocket_handler(&route) {
+                let local = local.clone();
+                let state = RouteState { svc: svc.clone(), topo: topo.clone(), route: route.clone() };
+                let upgrade = move |ws: axum::extract::ws::WebSocketUpgrade, raw: RawPathParams| {
+                    let st = state.clone();
+                    let local = local.clone();
+                    async move { ws.on_upgrade(move |socket| handle_ws(st, local, socket, raw)) }
+                };
+                let get = axum::routing::get(upgrade);
+                for axum_path in &axum_paths {
+                    router = router.route(axum_path, get.clone());
+                }
+                continue;
+            }
             // 每个端点：一个真正的 Axum handler，用提取器拿到路径参数后交给 PyroxService。
             let make = {
                 let state = RouteState { svc: svc.clone(), topo: topo.clone(), route: route.clone() };
@@ -991,6 +1018,42 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
             }
         }
     }
+    // 响应压缩：按 Accept-Encoding 协商（gzip），小于 minimum_size 的响应不动。挂在整棵路由器
+    // 的最外层，与 handler 返回 dict、Response 还是流式响应无关；已经带有 Content-Encoding 的
+    // 响应（handler 自己压缩过）不会被二次压缩。
+    // 跨源资源共享：预检应答与 Access-Control-* 头由 tower-http 的 CorsLayer 注入。
+    // 挂在压缩层之内：CORS 头在压缩前加上。
+    if let Some(cors) = &topo.cors {
+        use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+        let origins: Vec<HeaderValue> = cors.allow_origins.iter().filter_map(|o| o.parse::<HeaderValue>().ok()).collect();
+        let wildcard = cors.allow_origins.iter().any(|o| o == "*");
+        let layer = CorsLayer::new()
+            .allow_methods(cors.allow_methods.iter().filter_map(|m| m.parse::<hyper::http::Method>().ok()).collect::<Vec<_>>())
+            .allow_headers(cors.allow_headers.iter().filter_map(|h| h.parse::<hyper::http::HeaderName>().ok()).collect::<Vec<_>>())
+            .expose_headers(cors.expose_headers.iter().filter_map(|h| h.parse::<hyper::http::HeaderName>().ok()).collect::<Vec<_>>());
+        let layer = if wildcard && !cors.allow_credentials { layer.allow_origin(Any) } else { layer.allow_origin(AllowOrigin::list(origins)) };
+        let layer = if cors.allow_credentials { layer.allow_credentials(true) } else { layer };
+        let layer = match cors.max_age { Some(secs) => layer.max_age(std::time::Duration::from_secs(secs)), None => layer };
+        router = router.layer(layer);
+    }
+    if let Some(compression) = topo.compress {
+        use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
+        use tower_http::compression::CompressionLevel;
+        let level = match compression.compresslevel {
+            n if n <= 3 => CompressionLevel::Fastest,
+            n if n >= 7 => CompressionLevel::Best,
+            _ => CompressionLevel::Default,
+        };
+        let predicate = SizeAbove::new(compression.minimum_size).and(DefaultPredicate::new());
+        let layer = tower_http::compression::CompressionLayer::new()
+            .gzip(true)
+            .no_deflate()
+            .no_br()
+            .no_zstd()
+            .quality(level)
+            .compress_when(predicate);
+        router = router.layer(layer);
+    }
     router
 }
 
@@ -1002,6 +1065,78 @@ async fn dispatch(st: RouteState, raw: RawPathParams, req: Request) -> Response<
     parts.extensions.insert(params);
     let svc = st.svc.clone();
     svc.handle(st, Request::from_parts(parts, body)).await
+}
+
+/// 路由的唯一目标是 WebSocket handler（``Upstream.websocket``）时返回它。
+fn websocket_handler(route: &Route) -> Option<&Arc<pyrox_rt::PyCallable>> {
+    let targets = &route.service.targets;
+    if targets.len() != 1 {
+        return None;
+    }
+    match &*targets[0].upstream {
+        Upstream::Local(local) if local.websocket => Some(&local.handler),
+        _ => None,
+    }
+}
+
+/// WebSocket 连接已经升级：构造 Python 的 ``WebSocket`` 对象，调用 handler 并等它结束。
+///
+/// handler 由 ``compile_handler`` 编译：声明 ``socket: WebSocket`` 参数时，包装函数从请求上下文的
+/// ``__websocket__`` 键取到 socket；引擎把同一个对象既作为位置参数传入，也放进上下文字典。
+/// handler 返回或抛 ``WebSocketDisconnect`` 时发送 Close 帧并结束连接；其他异常按 500 的方式
+/// 记录日志（连接没有 HTTP 状态码可以返回）。心跳与超时不在本轮范围内。
+async fn handle_ws(st: RouteState, local: Arc<pyrox_rt::PyCallable>, socket: axum::extract::ws::WebSocket, raw: RawPathParams) {
+    let path_params: HashMap<String, String> = raw.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let span = tracing::info_span!(
+        "pyrox.upstream.local",
+        otel.kind = "client",
+        otel.name = "pyrox.websocket",
+        route = %st.route.id
+    );
+    handle_ws_inner(local, socket, path_params).instrument(span).await
+}
+
+async fn handle_ws_inner(local: Arc<pyrox_rt::PyCallable>, socket: axum::extract::ws::WebSocket, path_params: HashMap<String, String>) {
+    let traceparent = crate::telemetry::current_traceparent().unwrap_or_default();
+    // 同一连接内共享的上下文字典：与 HTTP 请求的 ctx_state 同形（traceparent、__dep_cleanup__ 等）。
+    // ``__websocket__`` 是 ``_step_websocket`` 读取 socket 的键。
+    let built = Python::attach(|py| -> PyResult<(Py<PyDict>, Py<PyAny>, Py<PyAny>)> {
+        let ws = crate::websocket::WebSocket::new(socket).into_py(py)?;
+        let ctx = PyDict::new(py);
+        ctx.set_item("traceparent", traceparent)?;
+        ctx.set_item("__websocket__", &ws)?;
+        let pp = PyDict::new(py);
+        for (k, v) in &path_params {
+            pp.set_item(k, v)?;
+        }
+        ctx.set_item("path_params", pp)?;
+        let args = PyList::new(py, vec![ws.clone_ref(py).into_any()])?.unbind().into_any();
+        Ok((ctx.unbind(), ws.into_any(), args))
+    });
+    let (ctx_state, ws_obj, args) = match built {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "构造 WebSocket 对象失败");
+            return;
+        }
+    };
+    let result = local.call_with_context_dict(args, Python::attach(|py| ctx_state.clone_ref(py))).await;
+    if let Err(e) = result {
+        // WebSocketDisconnect 是正常的结束方式（对端关闭后 handler 的 receive_* 抛出），不是错误。
+        let is_disconnect = Python::attach(|py| -> bool {
+            let cls = py.import("pyrox._signature").and_then(|m| m.getattr("WebSocketDisconnect")).ok();
+            cls.is_some_and(|cls| e.matches(py, &cls).unwrap_or(false))
+        });
+        if !is_disconnect {
+            tracing::error!(error = %e, "WebSocket handler 抛出异常");
+        }
+    }
+    // handler 结束：发送 Close 帧（1000）并关闭连接。close() 返回 awaitable，等它完成，
+    // 保证 Close 帧在连接被丢弃前发出。
+    let coro = Python::attach(|py| -> Option<Py<PyAny>> { ws_obj.bind(py).call_method1("close", (1000, "")).ok().map(|c| c.unbind()) });
+    if let Some(coro) = coro {
+        let _ = local.await_with_context_dict(coro, ctx_state).await;
+    }
 }
 
 #[cfg(test)]

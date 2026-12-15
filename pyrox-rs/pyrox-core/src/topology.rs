@@ -195,7 +195,12 @@ impl Upstream {
 
     /// 包装一个 Python 可调用对象，例如配置中 `Upstream.local(handler=fn)` 给出的函数。
     pub fn local(handler: PyCallable) -> Upstream {
-        Upstream::Local(LocalHandler { handler: Arc::new(handler) })
+        Upstream::Local(LocalHandler { handler: Arc::new(handler), websocket: false })
+    }
+
+    /// WebSocket 路由的 handler：``@app.websocket(path)``。
+    pub fn websocket(handler: PyCallable) -> Upstream {
+        Upstream::Local(LocalHandler { handler: Arc::new(handler), websocket: true })
     }
 }
 
@@ -285,6 +290,29 @@ impl RemoteCluster {
 
 pub struct LocalHandler {
     pub handler: Arc<PyCallable>,
+    /// ``@app.websocket(path)`` 的路由：handler 接收 ``WebSocket`` 对象，连接升级后由引擎驱动，不走普通分发。
+    pub websocket: bool,
+}
+
+/// 跨源资源共享配置，与 tower-http `CorsLayer` 的构造参数对应。
+#[derive(Clone, Debug)]
+pub struct Cors {
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<String>,
+    pub allow_headers: Vec<String>,
+    pub allow_credentials: bool,
+    pub expose_headers: Vec<String>,
+    pub max_age: Option<u64>,
+}
+
+/// 响应压缩配置：``App(compress=True)`` / ``CompressionLayer(minimum_size=..., compresslevel=...)``。
+/// 压缩在 Rust 侧由 tower-http 的 CompressionLayer 完成，按 Accept-Encoding 协商。
+#[derive(Clone, Copy, Debug)]
+pub struct Compression {
+    /// 小于这个字节数的响应不压缩（默认 500，与 Starlette 的 CompressionLayer 一致）。
+    pub minimum_size: u16,
+    /// 压缩级别 1-9：1-3 最快，4-6 默认，7-9 最高压缩率（tower-http 只暴露三档）。
+    pub compresslevel: i32,
 }
 
 /// 一份完整的拓扑快照，由 PyroxService 用 ArcSwap 持有。
@@ -297,15 +325,29 @@ pub struct Topology {
     pub routes: Vec<Route>,
     /// 全局过滤器，对所有路由生效，在 Service 与 Route 的过滤器之前执行。
     pub global_filters: Vec<Filter>,
+    /// 响应压缩；None 时不开。
+    pub compress: Option<Compression>,
+    /// 跨源资源共享配置：``App(cors=CorsLayer(...))``；由 tower-http 的 CorsLayer 执行。
+    pub cors: Option<Cors>,
 }
 
 impl Topology {
     pub fn new(routes: Vec<Route>) -> Topology {
-        Topology { routes, global_filters: Vec::new() }
+        Topology { routes, global_filters: Vec::new(), compress: None, cors: None }
     }
 
     pub fn with_global_filters(mut self, filters: Vec<Filter>) -> Topology {
         self.global_filters = filters;
+        self
+    }
+
+    pub fn with_compression(mut self, compression: Option<Compression>) -> Topology {
+        self.compress = compression;
+        self
+    }
+
+    pub fn with_cors(mut self, cors: Option<Cors>) -> Topology {
+        self.cors = cors;
         self
     }
 

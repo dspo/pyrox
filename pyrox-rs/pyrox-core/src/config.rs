@@ -63,6 +63,13 @@ impl ConfigSource {
                 let gateway = py.import("pyrox.http")?;
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("routes", app.getattr("routes")?)?;
+                // ``App(compress=True)`` 或 ``filters=[CompressionLayer(...)]``：把压缩配置一并交给 GatewayConfig。
+                if let Ok(compress) = app.getattr("compress") {
+                    kwargs.set_item("compress", compress)?;
+                }
+                if let Ok(cors) = app.getattr("cors") {
+                    kwargs.set_item("cors", cors)?;
+                }
                 gateway.getattr("GatewayConfig")?.call((), Some(&kwargs))?
             }
         };
@@ -77,8 +84,25 @@ impl ConfigSource {
             out.push(read_route(py, &route, &self.config_dir)?);
         }
         let global_filters = read_filters(py, &cfg.getattr("filters")?)?;
-        Ok(Topology::new(out).with_global_filters(global_filters))
+        let compress = read_compression(py, cfg)?;
+        let cors = read_cors(py, cfg)?;
+        Ok(Topology::new(out).with_global_filters(global_filters).with_compression(compress).with_cors(cors))
     }
+}
+
+/// 读取 ``GatewayConfig.compress``：``CompressionLayer(minimum_size=500, compresslevel=9)`` 或 ``True``。
+/// 没有设置（None / False）时不开压缩。
+fn read_compression(_py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Option<crate::topology::Compression>> {
+    let compress = cfg.getattr("compress")?;
+    if compress.is_none() {
+        return Ok(None);
+    }
+    if compress.is_instance_of::<pyo3::types::PyBool>() {
+        return Ok(if compress.extract::<bool>()? { Some(crate::topology::Compression { minimum_size: 500, compresslevel: 9 }) } else { None });
+    }
+    let minimum_size: u16 = compress.getattr("minimum_size")?.extract()?;
+    let compresslevel: i32 = compress.getattr("compresslevel")?.extract()?;
+    Ok(Some(crate::topology::Compression { minimum_size, compresslevel }))
 }
 
 fn read_route(py: Python<'_>, route: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Route> {
@@ -148,7 +172,9 @@ fn read_upstream(py: Python<'_>, upstream: &Bound<'_, PyAny>, config_dir: &Path)
         }
         "local" => {
             let handler = upstream.getattr("handler")?;
-            Ok(Upstream::local(PyCallable::new(py, handler)?))
+            let websocket: bool = upstream.getattr("is_websocket")?.extract()?;
+            let callable = PyCallable::new(py, handler)?;
+            if websocket { Ok(Upstream::websocket(callable)) } else { Ok(Upstream::local(callable)) }
         }
         other => Err(pyo3::exceptions::PyValueError::new_err(format!("未知的 Upstream kind: {other}"))),
     }
@@ -191,4 +217,28 @@ fn read_response_validator(py: Python<'_>, route: &Bound<'_, PyAny>) -> PyResult
         return Ok(None);
     }
     Ok(Some(PyCallable::new(py, validator)?))
+}
+
+
+/// 读取 ``GatewayConfig.cors``（``CorsLayer`` 配置描述符）；None 时不开。
+fn read_cors(_py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Option<crate::topology::Cors>> {
+    let cors = cfg.getattr("cors")?;
+    if cors.is_none() {
+        return Ok(None);
+    }
+    let list = |attr: &str| -> PyResult<Vec<String>> {
+        let mut out = Vec::new();
+        for item in cors.getattr(attr)?.try_iter()? {
+            out.push(item?.extract::<String>()?);
+        }
+        Ok(out)
+    };
+    Ok(Some(crate::topology::Cors {
+        allow_origins: list("allow_origins")?,
+        allow_methods: list("allow_methods")?,
+        allow_headers: list("allow_headers")?,
+        allow_credentials: cors.getattr("allow_credentials")?.extract()?,
+        expose_headers: list("expose_headers")?,
+        max_age: cors.getattr("max_age")?.extract()?,
+    }))
 }

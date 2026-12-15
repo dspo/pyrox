@@ -12,6 +12,7 @@ pub mod service;
 pub mod telemetry;
 pub mod topology;
 pub mod watch;
+pub mod websocket;
 
 pub use config::{ConfigSource, CONFIG_VAR};
 pub use engine::{Engine, TopologyBuilder};
