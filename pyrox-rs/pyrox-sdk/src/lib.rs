@@ -151,7 +151,7 @@ fn wrap_async_method(m: &syn::ImplItemFn) -> proc_macro2::TokenStream {
 fn emit_stub(module_name: &str, self_ty: &syn::Type, plain: &[&syn::ImplItemFn], async_fns: &[&syn::ImplItemFn]) {
     let class_name = type_name(self_ty);
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
-    let dir = std::path::Path::new(&manifest).join("python").join(module_name);
+    let dir = crate::typed_dict::python_source(&manifest).join(module_name);
     std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
 
     // ---- 存根：精确的类型，供 IDE 与类型检查 ----
@@ -330,7 +330,7 @@ fn param_name(a: &syn::FnArg) -> String {
 ///
 /// 用于 Rust → Python 的数据传递（SDK 返回值、回调结构）：数据由 Rust 构造，结构由
 /// Rust 的类型保证，Python 侧不需要运行时验证。TypedDict 零开销，运行时就是 dict。
-/// 存根写入 `python/<module>/_types.pyi`，随 wheel 安装；结构体还需要 `Serialize`。
+/// 存根写入 `python/src/<module>/_types.pyi`，随 wheel 安装；结构体还需要 `Serialize`。
 ///
 /// ```ignore
 /// #[derive(Serialize, PyTypedDict)]

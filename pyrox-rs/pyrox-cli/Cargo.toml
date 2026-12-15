@@ -10,6 +10,9 @@ name = "pyrox"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
 clap = { version = "4", features = ["derive"] }
+sha2 = "0.11.3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # 本 crate 独立于 pyrox-core / spike 等兄弟目录，不加入任何上级 workspace。

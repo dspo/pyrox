@@ -49,7 +49,7 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
 
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
     let module = module_name(&manifest);
-    let dir = std::path::Path::new(&manifest).join("python").join(&module);
+    let dir = python_source(&manifest).join(&module);
     std::fs::create_dir_all(&dir).expect("创建 python/<module>/ 失败");
     let path = dir.join("_types.pyi");
     let raw = std::fs::read_to_string(&path).unwrap_or_default();
@@ -111,6 +111,45 @@ pub(crate) fn module_name(manifest: &str) -> String {
         }
     }
     std::path::Path::new(manifest).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "sdk".into())
+}
+
+/// Python 包的生成目录：``<项目根>/python/src/<module>/``。
+///
+/// 项目级 ``python/`` 下只有一个 ``pyproject.toml``（由 ``pyrox init`` 生成），``src/`` 下每个
+/// SDK 一个目录，与 ``app/``（业务代码）、``crates/``（Rust）三者职责清晰。``.py`` / ``.pyi``
+/// 由宏写入，``.so`` 由 ``pyrox develop`` 放到同一位置，整个 ``src/`` 是生成物，加入 ``.gitignore``。
+///
+/// 项目根的判定：从 ``CARGO_MANIFEST_DIR`` 向上，最上层含 ``Cargo.toml`` 的目录。中间层
+/// （如 ``crates/``）可能没有 ``Cargo.toml``，不能在它处停下。可用 SDK 的 ``Cargo.toml`` 中
+/// ``[package.metadata.pyrox] python-source = "..."`` 覆盖（相对于 SDK 目录）。
+pub(crate) fn python_source(manifest: &str) -> std::path::PathBuf {
+    let sdk_dir = std::path::Path::new(manifest);
+    if let Ok(text) = std::fs::read_to_string(sdk_dir.join("Cargo.toml")) {
+        let mut in_section = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_section = line == "[package.metadata.pyrox]";
+                continue;
+            }
+            if in_section {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim() == "python-source" {
+                        return sdk_dir.join(v.trim().trim_matches('"'));
+                    }
+                }
+            }
+        }
+    }
+    let mut root = sdk_dir;
+    let mut dir = sdk_dir;
+    while let Some(parent) = dir.parent() {
+        if parent.join("Cargo.toml").exists() {
+            root = parent;
+        }
+        dir = parent;
+    }
+    root.join("python").join("src")
 }
 
 /// 删除 _types.pyi 中同名的旧块，避免重复生成。

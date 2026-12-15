@@ -1,12 +1,18 @@
-//! `pyrox develop [PATH]`：把工程中的 Rust SDK 安装到当前 `.venv`，供 Python 单测与 IDE 使用。
+//! `pyrox develop [PATH]`：把工程中的 Rust SDK 编译、打包并安装到当前 `.venv`，供 Python 单测与 IDE 使用。
 //!
-//! 工程里用 `#[pyrox_sdk]` 暴露给 Python 的 crate（通常在 `crates/` 或 `host/crates/` 下，
-//! 带 `pyproject.toml` 与 `[tool.maturin]`）会被逐个用 maturin 以 editable 方式装进 `.venv`。
-//! 装好后：
-//! - `import <module>` 在 `.venv` 中直接可用，单测里 `asyncio.run` 就能 `await` SDK 方法；
-//! - 宏生成的 `.pyi` 随之进入 `site-packages`，IDE 立即获得类型提示与补全。
+//! 工程里用 `#[pyrox::sdk]` 暴露给 Python 的 crate（依赖 `pyrox` 宏 crate、`[lib] crate-type` 含
+//! `cdylib`，通常在 `crates/` 下）逐个处理：
+//! 1. `cargo build --release -p <crate>` 编译出 `.so` / `.dylib`；
+//! 2. 复制到 `python/src/<module>/_native<EXT_SUFFIX>`，与宏生成的 `.py` / `.pyi` 放在一起
+//!    （`<module>` 就是 crate 名）；
+//! 3. 打成 wheel（`zip` + `dist-info`，不依赖 maturin）；
+//! 4. `uv pip install --force-reinstall --no-deps`。
 //!
-//! 这是开发期的高频操作，所以单独成为一个命令；`pyrox build -t whl` 产出的是可分发的 wheel。
+//! 装好后 `import <module>` 在 `.venv` 中直接可用，`.pyi` 进入 `site-packages`，IDE 立即获得
+//! 类型提示与补全。不用 `maturin develop`：它的 editable 模式用 `.pth` 把目录加进 `sys.path`，
+//! JetBrains 对此显示 Unknown；改了 Rust 代码总要重新编译，editable 对 `.so` 没有意义。
+//!
+//! 这是开发期的高频操作，所以单独成为一个命令。
 
 use std::path::{Path, PathBuf};
 
@@ -17,76 +23,82 @@ pub fn run(path: Option<&Path>) -> Result<(), String> {
     let sdks = find_sdk_crates(&project);
     if sdks.is_empty() {
         return Err(format!(
-            "{} 下没有找到 SDK crate：需要同时有 pyproject.toml（含 [tool.maturin]）与 src/lib.rs",
+            "{} 下没有找到 SDK crate：需要是依赖了 pyrox 宏 crate 且 crate-type 含 cdylib 的 Cargo 包",
             project.display()
         ));
     }
-    let maturin = util::find_uv_tool("maturin").ok_or_else(|| {
-        "找不到 maturin：请先执行 uv tool install maturin（并确认 ~/.local/bin 在 PATH 中）".to_string()
-    })?;
     // 只保证 .venv 存在，不执行 uv sync：develop 是开发期的高频操作，
     // 不应顺带改动依赖（那可能卸掉手动安装的包）。
     let python = crate::commands::env::venv_python(&project);
     if !python.exists() {
         crate::commands::env::ensure_venv_and_sync(&project)?;
     }
+    let (ext_suffix, platform_tag) = python_tags(&python)?;
 
-    let maturin = maturin.display().to_string();
-    for sdk in &sdks {
-        let name = sdk_dir_name(sdk);
-        println!("→ 安装 SDK {name}");
-        // maturin 要求 python-source 目录预先存在；.pyi 由宏在编译时写入其中。
-        // 还需要 __init__.py：只有 .pyi 与 .so 的目录会被 Python 当成命名空间包，.so 不会被加载。
-        let module = module_name(sdk);
-        let pkg = sdk.join("python").join(&module);
-        std::fs::create_dir_all(&pkg).map_err(|e| format!("创建 python/{module} 失败: {e}"))?;
-        // __init__.py 把 .so 中的内容导入到包的命名空间，Python 侧 `from <module> import X` 才可用。
-        let init = pkg.join("__init__.py");
-        let init_src = format!("from .{module} import *\n");
-        if !init.exists() || std::fs::read_to_string(&init).unwrap_or_default() != init_src {
-            std::fs::write(&init, &init_src).map_err(|e| format!("写入 {}/__init__.py 失败: {e}", pkg.display()))?;
-        }
-        // 不用 `maturin develop`：它的 editable 模式用 .pth 把 python/ 目录加进 sys.path，
-        // 其中与模块同名的目录（只含 .pyi）会遮住 .so。改用 build + 安装：改了 Rust 代码
-        // 总要重新编译，editable 对 .so 没有意义。
-        let out = sdk.join("target").join("wheels");
-        let mut build = Cmd::new(&maturin, sdk);
-        build.args(["build", "--release", "-o"]).arg(&out).env("PYO3_PYTHON", &python);
-        build.run().map_err(|e| format!("构建 {name} 失败: {e}"))?;
-        let wheel = newest_wheel(&out).ok_or_else(|| format!("在 {} 下没有找到构建出的 wheel", out.display()))?;
-        let mut install = Cmd::new("uv", sdk);
+    let source = project.join("python").join("src");
+    let out = project.join("target").join("wheels");
+    std::fs::create_dir_all(&out).map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
+
+    let mut installed = Vec::new();
+    for (name, crate_dir) in &sdks {
+        println!("→ 构建 SDK {name}");
+        // 1. 编译。
+        let mut build = Cmd::new("cargo", &project);
+        build.args(["build", "--release", "-p"]).arg(name).env("PYO3_PYTHON", &python);
+        build.run().map_err(|e| format!("编译 {name} 失败: {e}"))?;
+        // 2. 放置 .so。cargo 的产物名是 lib<name>.dylib / lib<name>.so，带 hash 的目录里找最新。
+        let native = find_native_artifact(&project, name)?;
+        let pkg_dir = source.join(name);
+        std::fs::create_dir_all(&pkg_dir).map_err(|e| format!("创建 {} 失败: {e}", pkg_dir.display()))?;
+        let dest = pkg_dir.join(format!("_native{ext_suffix}"));
+        std::fs::copy(&native, &dest).map_err(|e| format!("复制 {} 到 {} 失败: {e}", native.display(), dest.display()))?;
+        // 3. 打 wheel。wheel 名：<name>-<version>-<py tag>-<abi tag>-<platform>.whl
+        let version = crate_version(crate_dir)?;
+        let wheel = out.join(format!("{name}-{version}-{platform_tag}.whl"));
+        write_wheel(&wheel, &source, name, &version)?;
+        // 4. 安装。
+        let mut install = Cmd::new("uv", &project);
         install.args(["pip", "install", "--python"]).arg(&python).arg("--force-reinstall").arg("--no-deps").arg(&wheel);
         install.run().map_err(|e| format!("安装 {name} 失败: {e}"))?;
+        installed.push(name.clone());
     }
-    let modules: Vec<String> = sdks.iter().map(|p| module_name(p)).collect();
     println!(
         "\n已安装 {} 个 SDK：{}\n单测中直接 import 即可；IDE 类型提示来自随 wheel 安装的 .pyi。",
-        sdks.len(),
-        modules.join(", ")
+        installed.len(),
+        installed.join(", ")
     );
     Ok(())
 }
 
-/// 工程中所有 SDK crate：带 `pyproject.toml`（且声明了 maturin）与 `src/lib.rs` 的目录。
-/// 只在常见的 crate 目录下查找，避免遍历 `target/`。
-fn find_sdk_crates(project: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![project.to_path_buf(), project.join("crates"), project.join("host").join("crates")];
-    roots.retain(|p| p.is_dir());
+/// 工程中所有 SDK crate：根 Cargo.toml 的 [dependencies] 中，crate-type 含 cdylib 且依赖了 pyrox 宏 crate 的包。
+/// 名字（= Python 模块名）与目录。
+fn find_sdk_crates(project: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
-    for root in &roots {
-        for entry in util::list_dir(root) {
-            if !entry.is_dir() || entry.file_name().map(|n| n == "target").unwrap_or(false) {
-                continue;
-            }
-            if is_sdk_crate(&entry) {
-                found.push(entry.clone());
-            }
-            // 再往下看一层（crates/<name>/）。
-            for sub in util::list_dir(&entry) {
-                if sub.is_dir() && is_sdk_crate(&sub) {
-                    found.push(sub);
-                }
-            }
+    let root_manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap_or_default();
+    // 粗略解析 [dependencies] 段中的 path = "..." 依赖。
+    let mut in_deps = false;
+    for line in root_manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]" || line.starts_with("[dependencies.");
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once('=') else { continue };
+        let key = key.trim().trim_matches('"').to_string();
+        // package = "real-name" 时 crate 名以它为准。
+        let crate_name = rest
+            .split("package")
+            .nth(1)
+            .and_then(|s| s.split('"').nth(1))
+            .map(str::to_string)
+            .unwrap_or_else(|| key.clone());
+        let Some(path) = rest.split("path").nth(1).and_then(|s| s.split('"').nth(1)) else { continue };
+        let dir = project.join(path);
+        if is_sdk_crate(&dir) {
+            found.push((crate_name, dir));
         }
     }
     found.sort();
@@ -94,39 +106,140 @@ fn find_sdk_crates(project: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// SDK crate 的判别：带 `pyproject.toml`（声明了 maturin）与 `src/lib.rs`，且**不是**宿主
-/// （没有 `src/main.rs` 与 `[[bin]]`）。宿主的 `pyproject.toml` 是 whl 形态的入口，不是 SDK。
+/// SDK crate 的判别：`[lib] crate-type` 含 `cdylib`，且 `[dependencies]` 中有 `pyrox`（宏 crate）。
 fn is_sdk_crate(dir: &Path) -> bool {
-    let pyproject = dir.join("pyproject.toml");
-    if !pyproject.is_file() || !dir.join("src").join("lib.rs").is_file() {
-        return false;
+    let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return false };
+    let mut section = String::new();
+    let mut has_cdylib = false;
+    let mut has_pyrox = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line.to_string();
+            continue;
+        }
+        if section == "[lib]" && line.contains("cdylib") {
+            has_cdylib = true;
+        }
+        if (section == "[dependencies]" || section.starts_with("[dependencies.")) && (line.starts_with("pyrox ") || line.starts_with("pyrox =")) {
+            has_pyrox = true;
+        }
     }
-    if dir.join("src").join("main.rs").is_file() {
-        return false;
+    has_cdylib && has_pyrox
+}
+
+fn crate_version(crate_dir: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).map_err(|e| e.to_string())?;
+    util::toml_string_value(&text, "package", "version").ok_or_else(|| format!("{} 的 Cargo.toml 没有 [package] version", crate_dir.display()))
+}
+
+/// 从 Python 解释器取扩展模块后缀与 wheel 的平台 tag。
+/// `EXT_SUFFIX` 如 `.cpython-314-darwin.so` → py tag `cp314`、abi tag `cp314`；
+/// `sysconfig.get_platform()` 如 `macosx-11_0-arm64` → `macosx_11_0_arm64`（wheel 文件名用下划线）。
+fn python_tags(python: &Path) -> Result<(String, String), String> {
+    let script = "import sysconfig, sys; v = sys.version_info; \
+                  print(sysconfig.get_config_var('EXT_SUFFIX') or '.so'); \
+                  print('cp%d%d' % (v.major, v.minor)); \
+                  print(sysconfig.get_platform().replace('-', '_').replace('.', '_'))";
+    let out = std::process::Command::new(python)
+        .args(["-c", script])
+        .output()
+        .map_err(|e| format!("运行 {} 失败: {e}", python.display()))?;
+    if !out.status.success() {
+        return Err(format!("读取 Python 标签失败: {}", String::from_utf8_lossy(&out.stderr)));
     }
-    std::fs::read_to_string(&pyproject).map(|t| t.contains("[tool.maturin]")).unwrap_or(false)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() < 3 {
+        return Err("读取 Python 标签失败：输出不完整".into());
+    }
+    let tag = format!("{}-{}-{}", lines[1], lines[1], lines[2]);
+    Ok((lines[0].to_string(), tag))
 }
 
-fn sdk_dir_name(dir: &Path) -> String {
-    dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.display().to_string())
+/// 在 target/release 下找 crate 的原生产物：lib<name>.dylib / lib<name>.so / <name>.dll。
+fn find_native_artifact(project: &Path, name: &str) -> Result<PathBuf, String> {
+    let release = project.join("target").join("release");
+    let lib_name = name.replace('-', "_");
+    for candidate in [format!("lib{lib_name}.dylib"), format!("lib{lib_name}.so"), format!("{lib_name}.dll"), format!("lib{lib_name}.dll")] {
+        let p = release.join(&candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err(format!("在 {} 下没有找到 {} 的编译产物（lib{lib_name}.dylib / .so）", release.display(), name))
 }
 
-/// Python 侧的模块名：`[tool.maturin] module-name`，缺省时用目录名。
-fn module_name(dir: &Path) -> String {
-    let text = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap_or_default();
-    // module-name 可能是 "pkg._native"（编译模块），Python 侧的包名是 pkg。
-    let full = util::toml_string_value(&text, "tool.maturin", "module-name").unwrap_or_else(|| sdk_dir_name(dir));
-    full.split('.').next().unwrap_or(&full).to_string()
+/// 写 wheel：`zip` + `<name>-<version>.dist-info/{METADATA,WHEEL,RECORD}`。
+/// 源目录下只收 `<name>/` 子目录（一个 wheel 一个包）；RECORD 按规范记录每个文件的 sha256（urlsafe base64，去掉填充）。
+fn write_wheel(dest: &Path, source: &Path, name: &str, version: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let file = std::fs::File::create(dest).map_err(|e| format!("创建 {} 失败: {e}", dest.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let mut record: Vec<(String, String, usize)> = Vec::new();
+    let dist_info = format!("{name}-{version}.dist-info");
+    let pkg_dir = source.join(name);
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_files(&pkg_dir, &mut files)?;
+    files.sort();
+
+    // 包文件。
+    for path in files {
+        let rel = path.strip_prefix(source).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+        let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+        zip.start_file(rel.clone(), options).map_err(|e| e.to_string())?;
+        zip.write_all(&data).map_err(|e| e.to_string())?;
+        record.push((rel, sha256_b64(&data), data.len()));
+    }
+
+    // dist-info。
+    let metadata = format!(
+        "Metadata-Version: 2.1\nName: {name}\nVersion: {version}\nRequires-Python: >=3.14\n"
+    );
+    let wheel_txt = "Wheel-Version: 1.0\nGenerator: pyrox\nRoot-Is-Purelib: false\n";
+    let mut entries = vec![
+        (format!("{dist_info}/METADATA"), metadata.into_bytes()),
+        (format!("{dist_info}/WHEEL"), wheel_txt.as_bytes().to_vec()),
+    ];
+    for (rel, data) in &entries {
+        zip.start_file(rel.clone(), options).map_err(|e| e.to_string())?;
+        zip.write_all(data).map_err(|e| e.to_string())?;
+        record.push((rel.clone(), sha256_b64(data), data.len()));
+    }
+    // RECORD 自身：有路径、无 hash、无大小。
+    record.push((format!("{dist_info}/RECORD"), String::new(), 0));
+    let record_txt: String = record.iter().map(|(p, h, n)| if h.is_empty() { format!("{p},,\n") } else { format!("{p},{h},{n}\n") }).collect();
+    zip.start_file(format!("{dist_info}/RECORD"), options).map_err(|e| e.to_string())?;
+    zip.write_all(record_txt.as_bytes()).map_err(|e| e.to_string())?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
-/// 目录中最新的 wheel 文件。
-fn newest_wheel(dir: &Path) -> Option<PathBuf> {
-    let mut wheels: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map(|x| x == "whl").unwrap_or(false))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    wheels.sort_by_key(|(t, _)| *t);
-    wheels.pop().map(|(_, p)| p)
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            if entry.file_name() == "__pycache__" {
+                continue;
+            }
+            collect_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// sha256 → urlsafe base64（去掉 `=` 填充），RECORD 的格式。
+fn sha256_b64(data: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(data))
 }

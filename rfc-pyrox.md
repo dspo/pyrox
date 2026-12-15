@@ -329,6 +329,24 @@ fn main() {
 
 ### 4.2.1 SDK 的开发方式：宏消除 PyO3 样板
 
+SDK 的 Python 侧统一放在项目级 `python/` 下，与 `app/`（业务代码）、`crates/`（Rust）并列：
+
+```
+python/
+├── pyproject.toml              # 一个，描述 src/ 下的全部 SDK 包；不需要 maturin
+└── src/
+    ├── pyrox_meituan/          # 每个 SDK 一个目录，名字 = crate 名
+    │   ├── __init__.py         # #[pyrox::sdk] 生成
+    │   ├── __init__.pyi        # 宏生成
+    │   ├── _native.pyi         # 宏生成
+    │   └── _native.<abi>.so    # pyrox develop 编译放置
+    └── pyrox_taobao/
+```
+
+`#[pyrox::sdk]` 把 `.py` / `.pyi` 写到 `python/src/<crate 名>/`；`pyrox develop` 从根 `Cargo.toml` 的 `[dependencies]` 找出依赖了 `pyrox` 宏 crate 且 `crate-type` 含 `cdylib` 的包，逐个 `cargo build --release`，把 `.so` 复制到同一目录，打成 wheel（zip + `dist-info`，RECORD 按 PEP 427 用 urlsafe base64 的 sha256）后 `uv pip install`。不依赖 maturin：它要求每个包一个 `pyproject.toml` 且 `python-source` 在其目录内，无法表达"一个项目多个 SDK 共用一个 `python/`"的布局；而 wheel 的格式是开放的，打包本身约百行代码。整个 `python/src/` 是生成物，加入 `.gitignore`；`crates/<sdk>/` 下只有 Rust 源码。
+
+此前的布局是 `crates/<sdk>/python/`：生成物混在 Rust 源码目录里，xmj-mt 曾把 `.pyi` 与本机解释器绑定的 `.so` 提交进 git。
+
 Rust 实现的 SDK 通过 PyO3 暴露给 Python。直接用 PyO3 写 SDK 时，每个方法都要手写参数提取、把 `self` 与参数 clone 进 `'static` 的 async 块、用 `future_into_py` 提交到事件循环、再在 GIL 下把结果转成 Python 对象。xmj-mt 的美团 SDK 中这类样板占了暴露层 45 处，真正的业务语义只有 6 个方法。
 
 `pyrox-sdk-macros` 提供 `#[pyrox_sdk]`，让开发者只写纯 Rust 的 async 方法：
@@ -685,7 +703,6 @@ async def update_quota(
 以下能力属于 RFC 规划的一部分，对应的阶段尚未实现，此处列出以便对齐接口：
 
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
-- **SDK 的 Python 包生成到项目级 `python/` 目录**：`#[pyrox::sdk]` 目前把 `python/<module>/` 生成到 `crates/<sdk>/` 下，与 Rust 源码混在一起，且生成物容易被提交进 git（xmj-mt 曾提交了 `.pyi` 与本机构建的 `.so`）。应改为生成到 workspace 根的 `python/<module>/`——与 `app/`（业务代码）、`crates/`（Rust）并列，职责清晰，整个目录加入 `.gitignore`。宏通过 `[package.metadata.pyrox] python-source` 读取（默认向上找 workspace 根的 `python/`），maturin 的 `python-source` 指向同一路径；`import <module>` 来自 `site-packages`（`cargo pyrox develop` 安装），与生成位置无关。涉及宏、`pyrox develop`、`pyrox init` 模板、xmj-mt 的目录与 CI。
 
 Python 中间件（`@app.middleware("http")` 与 `call_next`）不另设：`Filter` 的 `rewrite` / `access`（请求前，可短路）与 `header_filter` / `body_filter` / `log`（响应后修改与记录）已覆盖 `call_next` 前后的全部场景，按阶段命名也比 `call_next` 更清晰。转发到远程上游的请求头修改由过滤器 `rewrite` 阶段的 `ctx["set_headers"]` / `ctx["del_headers"]` 完成。
 

@@ -378,6 +378,20 @@ assert "xmj_session" in r.cookies
 pyrox add-rust        # 给现有工程加一个 SDK crate
 ```
 
+生成的工程布局：
+
+```
+myapp/
+├── app/                            # Python 业务代码
+├── crates/myapp_sdk/               # Rust SDK，只有 src/ 与 Cargo.toml
+├── python/                         # 全部 SDK 的 Python 包
+│   ├── pyproject.toml              # 一个，不需要 maturin
+│   └── src/myapp_sdk/              # 宏生成 .py / .pyi，pyrox develop 编译 .so——整个 src/ 已 gitignore
+└── src/main.rs
+```
+
+多个 SDK 时在 `crates/` 下再加一个 crate（依赖 `pyrox` 宏 crate、`crate-type` 含 `cdylib`），`pyrox develop` 会自动识别并各自打包安装。
+
 编辑 `crates/myapp_sdk/src/lib.rs`：
 
 ```rust

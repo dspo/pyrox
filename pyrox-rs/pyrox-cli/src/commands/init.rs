@@ -72,7 +72,7 @@ pub fn rust_files(names: &Names) -> Vec<(String, String)> {
         ("src/main.rs".to_string(), templates::main_rs(names)),
         ("src/lib.rs".to_string(), templates::lib_rs(names)),
         (format!("{sdk}/Cargo.toml"), templates::sdk_cargo_toml(names)),
-        (format!("{sdk}/pyproject.toml"), templates::sdk_pyproject_toml(names)),
+        ("python/pyproject.toml".to_string(), templates::sdk_pyproject_toml(names)),
         (format!("{sdk}/src/lib.rs"), templates::sdk_lib_rs(names)),
     ]
 }

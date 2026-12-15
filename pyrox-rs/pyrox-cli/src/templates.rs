@@ -146,7 +146,7 @@ pub fn sdk_cargo_toml(name: &Names) -> String {
 /// SDK crate 的 `pyproject.toml`，供 maturin 构建与 `cargo pyrox develop` 识别。
 pub fn sdk_pyproject_toml(name: &Names) -> String {
         fill(
-            include_str!("../templates/sdk/pyproject.toml"),
+            include_str!("../templates/python-pyproject.toml"),
             &[
                 ("name", &name.name),
                 ("ident", &name.ident),

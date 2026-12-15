@@ -1,0 +1,9 @@
+[project]
+name = "{{ident}}-sdks"
+version = "0.1.0"
+requires-python = ">=3.14"
+
+# 本文件描述 python/src/ 下的全部 SDK 包。每个包由 crates/<同名 crate>/ 编译而来，
+# 源码在 crates/<crate>/src/，Python 侧的 .py / .pyi 由 #[pyrox::sdk] 在编译时生成，
+# .so 与 wheel 由 `pyrox develop` 生成——python/src/ 整个目录是生成物，已加入 .gitignore。
+# 不需要 maturin。
