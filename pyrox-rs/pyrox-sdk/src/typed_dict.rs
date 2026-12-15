@@ -95,18 +95,33 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
     }
 }
 
-/// 从 pyproject.toml 读取 Python 模块名；没有时用目录名。
+/// Python 模块名：crate 源码中 `#[pyrox::sdk(name = "<module>")]` 的名字。
+///
+/// 这是权威来源——`#[pyrox::sdk]` 据此生成包装类，`#[derive(PyTypedDict)]` 据此放置存根，
+/// `pyrox develop` 据此决定 `.so` 的位置。crate 名可以不同（例如 crate 叫 `meituan`、模块叫
+/// `pyrox_meituan`）。找不到时退回 crate 目录名。
 pub(crate) fn module_name(manifest: &str) -> String {
-    let pyproject = std::path::Path::new(manifest).join("pyproject.toml");
-    if let Ok(text) = std::fs::read_to_string(&pyproject) {
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("module-name") {
-                if let Some(v) = rest.split_once('=') {
-                    // module-name 可能是 "pkg._native"（编译模块），存根放在包目录 pkg/ 下。
-                    let full = v.1.trim().trim_matches('"').to_string();
-                    return full.split('.').next().unwrap_or(&full).to_string();
-                }
+    let src = std::path::Path::new(manifest).join("src");
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().map(|e| e != "rs").unwrap_or(true) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Some(pos) = text.find("pyrox::sdk") else { continue };
+            let rest = &text[pos..];
+            let Some(name_pos) = rest.find("name") else { continue };
+            let after = &rest[name_pos..];
+            let Some(q1) = after.find('"') else { continue };
+            if let Some(q2) = after[q1 + 1..].find('"') {
+                return after[q1 + 1..q1 + 1 + q2].to_string();
             }
         }
     }
