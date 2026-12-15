@@ -9,10 +9,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyModule};
 
 use crate::topology::{Node, PassHost, Route, Service, Topology, Upstream};
+use pyo3::types::PyDict;
 use pyrox_rt::PyCallable;
 
 /// 配置模块必须导出的变量名。
 pub const CONFIG_VAR: &str = "CONFIG";
+/// 约定的应用变量名：`app = App()`，引擎据此发现路由。
+pub const APP_VAR: &str = "app";
 
 /// 配置加载所需的路径与模块名。
 #[derive(Clone)]
@@ -46,7 +49,23 @@ impl ConfigSource {
         path.call_method1("insert", (0, project_root.to_string_lossy().to_string()))?;
         path.call_method1("insert", (0, self.config_dir.to_string_lossy().to_string()))?;
         let module = PyModule::import(py, &self.module)?;
-        let cfg = module.getattr(CONFIG_VAR)?;
+        // 优先读 CONFIG；没有时找 app（pyrox.http.App 实例），用它的路由构造配置。
+        // 只写 handler 的工程不需要 gateway_config.py：app/handlers/__init__.py 中的 app 即可。
+        let cfg = match module.getattr(CONFIG_VAR) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                let app = module.getattr(APP_VAR).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "{} 中既没有 {} 也没有 {}：请定义 app = App() 或 CONFIG = GatewayConfig(...)",
+                        self.module, CONFIG_VAR, APP_VAR
+                    ))
+                })?;
+                let gateway = py.import("pyrox.http")?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("routes", app.getattr("routes")?)?;
+                gateway.getattr("GatewayConfig")?.call((), Some(&kwargs))?
+            }
+        };
         self.read_config(py, &cfg)
     }
 

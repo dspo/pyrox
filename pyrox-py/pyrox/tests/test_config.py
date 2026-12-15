@@ -5,7 +5,7 @@ import inspect
 import pytest
 from pydantic import ValidationError
 
-from pyrox.gateway import GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
+from pyrox.http import GatewayConfig, Node, Route, Service, Upstream, WeightedTarget
 
 
 async def sample_handler(request):
@@ -33,13 +33,13 @@ def a_remote(addr: str = "10.0.0.1:8000") -> Upstream:
 
 
 def test_public_imports():
-    """网关拓扑从 pyrox.gateway 导入；顶层 pyrox 不再重导出任何符号。"""
+    """网关拓扑从 pyrox.http 导入；顶层 pyrox 不再重导出任何符号。"""
     import pyrox
-    import pyrox.gateway
+    import pyrox.http as gateway_mod
 
     for name in ("GatewayConfig", "Route", "Service", "Upstream", "Node"):
-        assert hasattr(pyrox.gateway, name)
-    assert "WeightedTarget" in pyrox.gateway.__all__
+        assert hasattr(gateway_mod, name)
+    assert "WeightedTarget" in gateway_mod.__all__
     # 顶层只有 __version__：导入路径必须写明子包。
     assert not hasattr(pyrox, "Route")
 

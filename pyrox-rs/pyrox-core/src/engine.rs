@@ -37,9 +37,14 @@ impl Engine {
     /// 应用入口通常只需要这一行，再链式调用 `.sdk(..)` 与 `.run()`。
     pub fn from_env() -> Self {
         let listen = std::env::var("PYROX_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-        Engine::new(".", listen)
-            .app_dir("app/handlers")
-            .config("app/config", "gateway_config")
+        // 配置模块按优先级：app/config/gateway_config.py（显式网关配置）→ app/handlers（app 变量）。
+        let engine = Engine::new(".", listen).app_dir("app/handlers");
+        if Path::new("app/config/gateway_config.py").exists() {
+            engine.config("app/config", "gateway_config")
+        } else {
+            // app/handlers 是包，从 app/ 目录导入为 handlers。
+            engine.config("app", "handlers")
+        }
     }
 
     pub fn new(project_dir: impl AsRef<Path>, listen: impl Into<String>) -> Self {

@@ -18,6 +18,7 @@ import contextlib
 import importlib
 import logging
 import os
+import re
 import time
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Generic, Literal, TypeVar
 
@@ -48,7 +49,11 @@ __all__ = [
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
     # 过滤器与依赖
-    "Filter", "depends", "state", "header", "auth_subject", "client_ip", "trace_id", "DependsMarker",
+    "Filter",
+    # 应用与路由
+    "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
+    # 依赖
+    "depends", "state", "header", "auth_subject", "client_ip", "trace_id", "DependsMarker",
     # 链路追踪
     "span", "start_span", "current_trace_id", "current_span_id", "current_traceparent",
     # 错误
@@ -140,6 +145,189 @@ class Filter(BaseModel):
         return type(self.obj).__name__
 
 
+
+
+# RFC 9110 §5.1：HTTP 方法名是一个 token，由 tchar 组成，区分大小写。
+# 标准方法名全大写；这里只要求它是合法 token，不限定在已知方法之内，
+# 以便网关能转发业务自定义的方法。
+_TCHAR = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]"
+_METHOD_TOKEN_RE = re.compile(rf"^{_TCHAR}+$")
+
+
+
+class Node(BaseModel):
+    """远程 Upstream 的一个节点地址。"""
+
+    addr: str  # 形如 "host:port"
+    weight: int = Field(default=1, ge=0)  # 必须 >= 0
+    priority: int = 0  # 数值越大越优先
+
+
+class Upstream(BaseModel):
+    """流量的最终去向。``remote`` 转发到远端集群，``local`` 调用进程内的 async 函数，
+    ``static`` 提供磁盘上的静态文件。"""
+
+    kind: Literal["remote", "local", "static"]
+
+    # remote 专用
+    nodes: list[Node] = []
+    pass_host: Literal["pass", "node", "rewrite"] = "pass"
+    upstream_host: str | None = None
+
+    # local 专用
+    handler: Callable | None = None  # 一个 async 函数
+
+    # static 专用：目录的绝对路径
+    directory: str | None = None
+
+    @classmethod
+    def remote(
+        cls,
+        nodes: list[Node],
+        pass_host: Literal["pass", "node", "rewrite"] = "pass",
+        upstream_host: str | None = None,
+    ) -> Upstream:
+        """构造一个远程 Upstream。``pass_host="rewrite"`` 时必须提供 ``upstream_host``。"""
+        return cls(
+            kind="remote",
+            nodes=nodes,
+            pass_host=pass_host,
+            upstream_host=upstream_host,
+        )
+
+    @classmethod
+    def local(cls, handler: Callable) -> Upstream:
+        """构造一个本地 Upstream，``handler`` 是一个 async 函数。
+
+        ``handler`` 会经 :func:`pyrox.signature.compile_handler` 处理（在验证器中，因此
+        直接构造与 ``model_validate`` 也不例外）：按函数签名声明参数的 handler 被替换为
+        一个第一个参数名为 ``req`` 的包装函数，引擎据此传入 Request 对象，包装函数再按
+        加载期生成的计划提取参数；不需要绑定的 handler（第一个参数已经是 ``req`` 且只有
+        这一个参数）原样保存。
+        """
+        return cls(kind="local", handler=handler)
+
+    @classmethod
+    def static(cls, directory: str | Path) -> Upstream:
+        """构造一个静态文件 Upstream：请求路径对应 ``directory`` 下的文件。
+
+        ``directory`` 相对于配置文件所在的目录解析。未命中的路径返回 404，不会落到其他路由。
+        """
+        return cls(kind="static", directory=str(directory))
+
+    @model_validator(mode="after")
+    def _check_kind(self) -> Upstream:
+        if self.kind == "remote":
+            if not self.nodes:
+                raise ValueError("remote upstream must have at least one node")
+        elif self.kind == "static":
+            if not self.directory:
+                raise ValueError("static upstream must have a directory")
+        else:
+            if self.handler is None:
+                raise ValueError("local upstream must have a handler")
+            if not callable(self.handler):
+                raise ValueError("local upstream handler must be callable")
+            # 把按签名声明参数的 handler 包装成第一个参数为 req 的函数。对已经是包装函数
+            # （或本来就不需要绑定）的 handler，compile_handler 原样返回，因此重复验证
+            # 不会重复包装。签名无法编译时抛 SignatureError，由 pydantic 包成 ValidationError。
+            self.handler = compile_handler(self.handler)
+        if self.pass_host == "rewrite" and not self.upstream_host:
+            raise ValueError("upstream_host is required when pass_host is 'rewrite'")
+        return self
+
+
+class WeightedTarget(BaseModel):
+    """Service 分流的一个目标及其权重。"""
+
+    upstream: Upstream
+    weight: int = Field(default=1, gt=0)  # 必须 > 0
+
+
+
+class Service(BaseModel):
+    """把流量按权重分发到一个或多个 Upstream。"""
+
+    targets: list[WeightedTarget] = []  # 构造后至少有一个元素
+    filters: list[Filter] = []
+
+    @model_validator(mode="after")
+    def _check_targets(self) -> Service:
+        if not self.targets:
+            raise ValueError("service must have at least one target")
+        return self
+
+
+class Route(BaseModel):
+    """一条请求匹配规则，只指向一个 Service。
+
+    ``paths`` 与 ``path`` 至少提供一个，同时提供时合并。目标可以是一个已有的
+    ``service``，或者内联一个 ``upstream``；后者（以及二者都不提供时）由框架
+    生成一个匿名的 Service，保证 ``service`` 字段总能读到。
+    """
+
+    paths: list[str] = []
+    path: str | None = None
+    methods: list[str] = []  # 形如 ["GET", "POST"]，为空表示全部允许
+    priority: int = 0
+
+    service: Service | None = None
+    upstream: Upstream | None = None
+    filters: list[Filter] = []
+
+    # 标记本实例是否已经完成过匿名 Service 的生成。
+    #
+    # pydantic 把一个已构造的模型嵌入父模型（例如放进 GatewayConfig.routes）时，
+    # 会保留实例本身，但仍会重新执行 mode="after" 验证器。解析过的 Route 同时
+    # 带有 service 与 upstream，若不区分就会误报「二者不能同时提供」。
+    # 这个私有属性不参与序列化，Rust 侧看不到它。
+    _resolved: bool = PrivateAttr(default=False)
+
+    @field_validator("methods")
+    @classmethod
+    def _check_methods(cls, methods: list[str]) -> list[str]:
+        normalized = []
+        for method in methods:
+            if not _METHOD_TOKEN_RE.match(method):
+                raise ValueError(f"invalid HTTP method name: {method!r}")
+            normalized.append(method.upper())
+        return normalized
+
+    @model_validator(mode="after")
+    def _resolve(self) -> Route:
+        if not self.paths and not self.path:
+            raise ValueError("route must provide at least one of 'paths' or 'path'")
+
+        if self._resolved:
+            # 已经解析过：这是对既有实例的重新验证，保持原样。
+            return self
+
+        if self.service is not None and self.upstream is not None:
+            # 二者同时出现有两种来源：
+            #   1. 已经解析过的 Route 被 model_dump() 后重新加载（service 是由 upstream
+            #      派生的匿名 Service），这是合法的往返，不能误报；
+            #   2. 用户真的同时指定了一个独立的 service 和一个 upstream，这是冲突。
+            # 匿名 Service 的形状是固定的：恰好一个目标，且该目标就是 upstream 本身。
+            if not self._is_anonymous_service(self.service):
+                raise ValueError("route cannot set both 'service' and 'upstream'")
+
+        if self.service is None:
+            # 匿名 Service。它是唯一允许 targets 为空的例外，所以绕过校验构造。
+            targets = [WeightedTarget(upstream=self.upstream)] if self.upstream is not None else []
+            self.service = Service.model_construct(targets=targets)
+
+        if self.path is not None:
+            # 合并 paths 与 path；合并后 path 不再单独保留，避免 Rust 侧重复读取。
+            self.paths = [*self.paths, self.path]
+            self.path = None
+
+        self._resolved = True
+        return self
+
+    def _is_anonymous_service(self, service: Service) -> bool:
+        """"service" 是否就是由 "self.upstream" 派生出来的匿名 Service。"""
+        targets = service.targets
+        return len(targets) == 1 and targets[0].upstream == self.upstream
 
 
 ROUTE_ATTR = "__pyrox_route__"
@@ -566,3 +754,119 @@ def current_span_id() -> str | None:
     if ctx is None or ctx.span_id == 0:
         return None
     return format(ctx.span_id, "016x")
+class GatewayConfig(BaseModel):
+    """一个网关实例的完整拓扑。"""
+
+    routes: list[Route] = []
+    filters: list[Filter] = []  # 全局过滤器，对所有路由生效
+    filters: list[Filter] = []  # 全局过滤器，对所有路由生效
+
+def collect_routes(*modules_or_objs: object) -> list[Route]:
+    """从模块或对象中收集所有用 ``@get`` 等装饰器声明的 handler，转为 Route 列表。
+
+    装饰器写法的配套函数：装饰器只把路由元数据挂在函数上，由这里统一构造 Route。
+    传入模块时扫描其顶层函数；传入对象时扫描其属性。顺序与源码中的定义顺序一致。
+    """
+    import inspect
+
+    routes: list[Route] = []
+    seen: set[int] = set()
+    for target in modules_or_objs:
+        members = inspect.getmembers(target) if inspect.ismodule(target) or inspect.isclass(target) else [(None, target)]
+        for _, obj in members:
+            if not callable(obj) or id(obj) in seen:
+                continue
+            meta = getattr(obj, ROUTE_ATTR, None)
+            if meta is None:
+                continue
+            seen.add(id(obj))
+            routes.append(
+                Route(
+                    path=meta["path"],
+                    methods=meta["methods"],
+                    filters=meta["filters"],
+                    priority=meta["priority"],
+                    upstream=Upstream.local(handler=obj),
+                )
+            )
+    return routes
+
+
+class App:
+    """应用：路由挂在它上面，对应 FastAPI 的 ``FastAPI()``。
+
+    .. code-block:: python
+
+        from pyrox.http import App
+
+        app = App()
+
+        @app.get("/api/hello")
+        async def hello(name: str = "world") -> dict:
+            return {"message": f"hello, {name}"}
+
+    引擎在 ``app/handlers/__init__.py`` 中找名为 ``app`` 的变量，读取它的路由。
+    需要网关能力（负载均衡、全局过滤器）时，用 ``GatewayConfig(app=app)`` 组装。
+    """
+
+    def __init__(self, *, filters: list[Filter] | None = None) -> None:
+        self.filters: list[Filter] = filters or []
+        self._routes: list[Route] = []
+
+    @property
+    def routes(self) -> list[Route]:
+        return list(self._routes)
+
+    def include(self, other: "App | Router", *, prefix: str = "") -> None:
+        """把另一个 App 或 Router 的路由合并进来，对应 ``include_router``。"""
+        for r in other.routes:
+            if prefix:
+                r = r.model_copy(update={"paths": [prefix + p for p in r.paths]})
+            self._routes.append(r)
+
+    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int) -> None:
+        self._routes.append(
+            Route(path=path, methods=methods, filters=[*self.filters, *(filters or [])], priority=priority, upstream=Upstream.local(handler=fn))
+        )
+
+    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+        """注册 GET（含 HEAD）路由。"""
+        def deco(fn):
+            self._add(fn, path, ["GET"], filters, priority)
+            return fn
+        return deco
+
+    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+        def deco(fn):
+            self._add(fn, path, ["POST"], filters, priority)
+            return fn
+        return deco
+
+    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+        def deco(fn):
+            self._add(fn, path, ["PUT"], filters, priority)
+            return fn
+        return deco
+
+    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+        def deco(fn):
+            self._add(fn, path, ["PATCH"], filters, priority)
+            return fn
+        return deco
+
+    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+        def deco(fn):
+            self._add(fn, path, ["DELETE"], filters, priority)
+            return fn
+        return deco
+
+    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0):
+        """注册任意方法组合的路由。"""
+        def deco(fn):
+            self._add(fn, path, methods, filters, priority)
+            return fn
+        return deco
+
+
+class Router(App):
+    """路由分组，对应 FastAPI 的 ``APIRouter``。用 ``app.include(router, prefix="/users")`` 合并到应用。"""

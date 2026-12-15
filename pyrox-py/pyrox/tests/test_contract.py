@@ -5,7 +5,7 @@ Rust 引擎在加载期按固定路径访问这些符号。它们的名字和位
 """
 
 import pyrox._signature
-import pyrox.gateway
+import pyrox.http as gateway_mod
 import pyrox.http
 
 
@@ -18,9 +18,9 @@ def test_signature_contract():
 def test_gateway_contract():
     """引擎读取拓扑时按属性名访问这些对象。"""
     for name in ("GatewayConfig", "Route", "Service", "Upstream"):
-        assert hasattr(pyrox.gateway, name)
-    cfg = pyrox.gateway.GatewayConfig
-    route = pyrox.gateway.Route
+        assert hasattr(gateway_mod, name)
+    cfg = gateway_mod.GatewayConfig
+    route = gateway_mod.Route
     # 引擎读取的属性名
     import inspect
 

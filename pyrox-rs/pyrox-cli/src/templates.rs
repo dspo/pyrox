@@ -75,6 +75,10 @@ pub fn gateway_config_py() -> &'static str {
         include_str!("../templates/gateway_config.py")
     }
 
+pub fn handlers_init_py() -> &'static str {
+        include_str!("../templates/__init__.py")
+    }
+
 pub fn handlers_py() -> &'static str {
         include_str!("../templates/views.py")
     }

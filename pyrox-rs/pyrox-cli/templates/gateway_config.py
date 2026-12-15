@@ -1,12 +1,14 @@
-"""声明式拓扑：修改本文件或 app/ 下的代码后，引擎会自动重新加载。
+"""网关配置（可选）。
 
-路由有两种等价的写法：在 app/handlers/views.py 里用 @get / @post 装饰器声明，
-或者在这里显式定义 Route -> Upstream。两种可以混用。
+只写 handler 不需要这个文件：引擎在 app/handlers/views.py 中找 app 变量。
+需要多上游负载均衡、全局过滤器时才在这里组装，路由仍然来自 app。
 """
-from pyrox.gateway import GatewayConfig, Route, Upstream, collect_routes
+from pyrox.http import App, GatewayConfig
 
-from handlers import views
+from handlers.views import app
 
-CONFIG = GatewayConfig(routes=[
-    *collect_routes(views),  # 装饰器声明的路由
-])
+CONFIG = GatewayConfig(
+    routes=app.routes,
+    # filters=[TraceFilter()],              # 全局过滤器
+    # services=[Service(name="api", ...)],  # 负载均衡
+)

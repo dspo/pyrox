@@ -52,11 +52,7 @@ fn python_files(pyproject: String) -> Vec<(String, String)> {
     vec![
         ("pyproject.toml".to_string(), pyproject),
         (".gitignore".to_string(), templates::gitignore().to_string()),
-        (
-            "app/config/gateway_config.py".to_string(),
-            templates::gateway_config_py().to_string(),
-        ),
-        ("app/handlers/__init__.py".to_string(), String::new()),
+        ("app/handlers/__init__.py".to_string(), templates::handlers_init_py().to_string()),
         (
             "app/handlers/views.py".to_string(),
             templates::handlers_py().to_string(),
