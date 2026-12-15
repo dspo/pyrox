@@ -4,3 +4,9 @@ __pycache__/
 dist/
 target/
 .mt-token.json
+
+# SDK 的生成物：#[pyrox::sdk] 在编译时写出的存根与 maturin 构建的扩展模块。
+# python/<module>/ 下的 .pyi 由宏生成，.so 由 maturin build 生成，都不要提交。
+crates/*/python/**/*.pyi
+crates/*/python/**/_native*.so
+crates/*/python/**/_native*/
