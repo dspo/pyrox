@@ -60,7 +60,7 @@ myapp/
 |---|---|
 | 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig` |
 | 请求与响应 | `Request`、`Response`、`JSONResponse`、`RedirectResponse`、`HTTPException` |
-| 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Depends` |
+| 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Form`、`File`、`UploadFile`、`Depends` |
 | 过滤器与追踪 | `Filter`、`state`、`span`、`current_trace_id` |
 
 顶层 `pyrox` 不导出任何符号。

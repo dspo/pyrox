@@ -218,7 +218,7 @@ handler 的参数获取有三种方式，按接口形态选择：签名绑定（
 
 签名绑定用与 FastAPI 同名同形的参数标记声明来源与约束：`Annotated[int, Query(ge=1, le=100)]`、`Annotated[str | None, Header(alias="X-Token")]`、`Annotated[str, Body()]`、`Annotated[User, Depends(current_user)]`。参数标记（`pyrox._params.ParamMarker`）与依赖标记（`DependsMarker`）并列：依赖是完全自定义的提取函数，参数标记只改变查找位置与约束，值的类型仍来自注解。约束在加载期用 Pydantic 编译成 `TypeAdapter`，运行期只有一次 `validate_python`；违反约束抛 `ConstraintViolation`，`detail` 是 Pydantic 的错误描述。不写标记时基础类型先查路径参数再查查询参数，Pydantic 模型是请求体。
 
-装饰器的 `status_code` 是 handler 返回字典时的默认状态码，与 FastAPI 一致；返回 `Response` 对象时以对象为准。`response_model` 声明响应的类型：加载期用 `TypeAdapter` 编译成校验函数，handler 返回字典时先校验（过滤多余字段、补默认值、转换类型）再序列化；不符合声明时返回 500，因为这是服务端的 bug 而不是客户端的错误。返回 `Response` 对象时不介入。依赖或过滤器需要主动结束时抛 `HTTPException(401, {"error": "未登录"})`（旧名 `HTTPError` 保留为别名），框架转为对应状态码，响应体为 `{"error": ..., "detail": ...}`：`error` 是稳定的错误码，`detail` 是人类可读的信息。这与 FastAPI 的 `{"detail": ...}` 不同，保留 `error` 是为了让调用方按错误码分支。
+装饰器的 `status_code` 是 handler 返回字典时的默认状态码，与 FastAPI 一致；返回 `Response` 对象时以对象为准。`response_model` 声明响应的类型：加载期用 `TypeAdapter` 编译成校验函数，handler 返回字典时先校验（过滤多余字段、补默认值、转换类型）再序列化；不符合声明时返回 500，因为这是服务端的 bug 而不是客户端的错误。返回 `Response` 对象时不介入。`Form()` 从 urlencoded 或 multipart 的文本字段取值，`File()` 从 multipart 的文件部分取值（`UploadFile`，由 Rust 实现，内存中持有内容），同一 handler 内共享一次解析；handler 声明 `res: Response` 参数时注入空对象，设置的头与状态码在返回字典时合并到响应。依赖或过滤器需要主动结束时抛 `HTTPException(401, {"error": "未登录"})`（旧名 `HTTPError` 保留为别名），框架转为对应状态码，响应体为 `{"error": ..., "detail": ...}`：`error` 是稳定的错误码，`detail` 是人类可读的信息。这与 FastAPI 的 `{"detail": ...}` 不同，保留 `error` 是为了让调用方按错误码分支。
 
 `header_filter` 与 `body_filter` 阶段额外接收 `response`：前者可修改 `response.headers`，后者以字节块为单位处理 `response.body`。
 
