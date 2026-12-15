@@ -27,6 +27,20 @@ pyrox serve
 
 打开 http://127.0.0.1:8080/api/hello 看到 `{"message": "hello, world"}`。修改 `app/handlers/views.py`，保存后立即生效，不需要重启。
 
+生成的 `app/handlers/views.py`：
+
+```python
+from pyrox.http import App
+
+app = App()
+
+@app.get("/api/hello")
+async def hello(name: str = "world") -> dict:
+    return {"message": f"hello, {name}"}
+```
+
+引擎从 `app` 变量读取路由，不需要配置文件。
+
 生成的工程：
 
 ```
@@ -40,38 +54,21 @@ myapp/
 
 ## 命名空间
 
-按开发者正在做什么分包，而不是按实现机制：
+所有公开 API 都在 `pyrox.http` 一个包里，`__all__` 按三组排列：
 
-| 包 | 用途 |
+| 组 | 符号 |
 |---|---|
-| `pyrox.http` | 写 handler：路由装饰器、`Request` / `Response`、过滤器、依赖、链路追踪 |
-| `pyrox.gateway` | 配置网关：`GatewayConfig` / `Route` / `Service` / `Upstream` |
+| 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig` |
+| 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTTPError` |
+| 过滤器、依赖、追踪 | `Filter`、`Depends`、`state`、`Header`、`span`、`current_trace_id` |
 
-顶层 `pyrox` 不导出任何符号，导入路径必须写明子包。看到 `from pyrox.gateway import Route` 就知道这是网关配置，看到 `from pyrox.http import get` 就知道这是接口。
+顶层 `pyrox` 不导出任何符号。
 
 ## 写路由
 
 两种等价的写法，可以混用。
 
-**装饰器**：路由与 handler 放在一起，适合大多数接口。
-
-```python
-from pyrox.http import get
-
-@get("/api/users/{user_id}")
-async def get_user(user_id: int, verbose: bool = False) -> dict:
-    return {"user_id": user_id, "verbose": verbose}
-```
-
-**显式定义**：`Route -> Upstream`，适合需要把路由与实现分开组织的场景。
-
-```python
-from pyrox.gateway import GatewayConfig, Route, Upstream
-
-CONFIG = GatewayConfig(routes=[
-    Route(path="/api/users/{user_id}", methods=["GET"], upstream=Upstream.local(get_user)),
-])
-```
+路由挂在 `app` 上，参数按签名绑定：路径参数、查询参数按名字和类型自动转换，类型不符返回 400。请求体用 Pydantic 模型声明，校验失败返回 422。
 
 参数按签名绑定：路径参数、查询参数按名字和类型自动转换，类型不符返回 400。请求体用 Pydantic 模型声明，校验失败返回 422。
 
