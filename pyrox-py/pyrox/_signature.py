@@ -46,15 +46,80 @@ __all__ = [
 
 
 class Headers:
-    """请求头集合：``get(name, default=None)`` 名称大小写不敏感，支持 ``"Name" in headers``。
+    """请求/响应头集合：``get(name, default=None)`` 名称大小写不敏感，支持 ``"Name" in headers``。
 
     同名头出现多次时用 :meth:`get_list` 取全部值；:meth:`multi_items` 返回全部 ``(name, value)`` 对。
+    引擎传给 handler 的请求头是接口相同的 Rust 对象；``pyrox.testing.Response.headers`` 与测试
+    客户端构造请求头时使用这个 Python 实现。
     """
 
-    def get(self, name: str, default: str | None = None) -> str | None: ...
-    def __contains__(self, name: str) -> bool: ...
-    def get_list(self, name: str) -> list[str]: ...
-    def multi_items(self) -> list[tuple[str, str]]: ...
+    def __init__(self, items: Sequence[tuple[str, str]] = ()) -> None:
+        self._items: list[tuple[str, str]] = [(str(name), str(value)) for name, value in items]
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        lower = name.lower()
+        for key, value in self._items:
+            if key.lower() == lower:
+                return value
+        return default
+
+    def __contains__(self, name: str) -> bool:
+        lower = name.lower()
+        return any(key.lower() == lower for key, _ in self._items)
+
+    def get_list(self, name: str) -> list[str]:
+        lower = name.lower()
+        return [value for key, value in self._items if key.lower() == lower]
+
+    def multi_items(self) -> list[tuple[str, str]]:
+        return list(self._items)
+
+    def __getitem__(self, name: str) -> str:
+        value = self.get(name)
+        if value is None:
+            raise KeyError(name)
+        return value
+
+    def __setitem__(self, name: str, value: str) -> None:
+        lower = name.lower()
+        self._items = [(key, val) for key, val in self._items if key.lower() != lower]
+        self._items.append((str(name), str(value)))
+
+    def add(self, name: str, value: str) -> None:
+        """追加一个头；同名的已有值保留（与 ``set_cookie`` 的多值语义一致）。"""
+        self._items.append((str(name), str(value)))
+
+    def keys(self) -> list[str]:
+        return [key for key, _ in self._items]
+
+    def values(self) -> list[str]:
+        return [value for _, value in self._items]
+
+    def items(self) -> list[tuple[str, str]]:
+        return list(self._items)
+
+    def to_dict(self) -> dict[str, str]:
+        """全部头转为字典（键为小写，同名的后者覆盖前者）。"""
+        out: dict[str, str] = {}
+        for key, value in self._items:
+            out[key.lower()] = value
+        return out
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Headers):
+            return self.multi_items() == other.multi_items()
+        if isinstance(other, Mapping):
+            return self.to_dict() == {str(k).lower(): str(v) for k, v in other.items()}
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"Headers({self._items!r})"
 
 
 class BodyProxy:
