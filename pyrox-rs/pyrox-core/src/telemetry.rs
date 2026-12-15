@@ -27,11 +27,18 @@ pub fn init(service_name: &str) -> Result<(), String> {
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-        .with(OpenTelemetryLayer::new(provider.tracer("pyrox")))
-        .init();
+    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    // span 默认不导出：opentelemetry_stdout 的 JSON 会混进 stdout，与业务日志混在一起。
+    // 需要在本地看 span 时设置 PYROX_OTEL_STDOUT=1；接入 OTLP 导出器后改为按 OTEL_EXPORTER_OTLP_ENDPOINT 开启。
+    if std::env::var_os("PYROX_OTEL_STDOUT").is_some() {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt)
+            .with(OpenTelemetryLayer::new(provider.tracer("pyrox")))
+            .init();
+    } else {
+        tracing_subscriber::registry().with(filter).with(fmt).init();
+    }
     Ok(())
 }
 

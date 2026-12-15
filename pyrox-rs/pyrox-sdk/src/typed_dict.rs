@@ -56,7 +56,9 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro2::TokenStream {
     // 剥掉旧的文件头（每次重新生成只写一次）与同名类型的旧块。
     // 剥掉旧的文件头与 __all__：它们每次重新生成。
     let existing: String = raw.lines().filter(|l| !l.starts_with("from typing import") && !l.starts_with("__all__ = ")).map(|l| format!("{l}\n")).collect();
+    // 压缩连续空行：块末尾与上一轮残留的空行会随每次生成累积。
     let existing = remove_block(&existing, &name.to_string());
+    let existing = collapse_blank_lines(&existing);
     let block = format!(
         "class {}{}(TypedDict):\n    \"\"\"由 PyTypedDict 宏生成，对应 Rust 的 `{}`。\"\"\"\n{}",
         name, generic_decl, name, fields_src
@@ -112,6 +114,27 @@ pub(crate) fn module_name(manifest: &str) -> String {
 }
 
 /// 删除 _types.pyi 中同名的旧块，避免重复生成。
+/// 把连续的空行压缩为一个，并去掉开头与结尾的空行。
+pub(crate) fn collapse_blank_lines(src: &str) -> String {
+    let mut out = String::new();
+    let mut blank = false;
+    for line in src.lines() {
+        if line.trim().is_empty() {
+            if !out.is_empty() {
+                blank = true;
+            }
+            continue;
+        }
+        if blank {
+            out.push('\n');
+            blank = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 pub(crate) fn remove_block(src: &str, name: &str) -> String {
     let marker = format!("class {}(", name).to_string();
     let marker_generic = format!("class {}[", name);
@@ -241,4 +264,14 @@ pub(crate) fn py_type(ty: &Type) -> String {
         };
     }
     "Any".to_string()
+}
+
+#[cfg(test)]
+mod blank_line_tests {
+    use super::collapse_blank_lines;
+
+    #[test]
+    fn collapses_runs_and_trims_ends() {
+        assert_eq!(collapse_blank_lines("\n\n\na\n\n\n\nb\n\n"), "a\n\nb\n");
+    }
 }
