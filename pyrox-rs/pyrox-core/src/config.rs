@@ -91,9 +91,10 @@ fn read_route(py: Python<'_>, route: &Bound<'_, PyAny>, config_dir: &Path) -> Py
     let methods: Vec<http::Method> = methods.iter().filter_map(|m| m.parse().ok()).collect();
     let priority: i32 = route.getattr("priority")?.extract()?;
     let status_code: u16 = route.getattr("status_code")?.extract()?;
+    let response_validator = read_response_validator(py, route)?;
     let filters = read_filters(py, &route.getattr("filters")?)?;
     let service = read_service(py, &route.getattr("service")?, config_dir)?;
-    Ok(Route { id: format!("{}#{}", paths.first().cloned().unwrap_or_default(), priority), paths, methods, priority, filters, service: Arc::new(service), status_code })
+    Ok(Route { id: format!("{}#{}", paths.first().cloned().unwrap_or_default(), priority), paths, methods, priority, filters, service: Arc::new(service), status_code, response_validator })
 }
 
 fn read_service(py: Python<'_>, service: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Service> {
@@ -175,4 +176,14 @@ fn read_filters(py: Python<'_>, filters: &Bound<'_, PyAny>) -> PyResult<Vec<crat
         out.push(crate::topology::Filter { name, priority, hooks });
     }
     Ok(out)
+}
+
+
+/// 读取 `route.response_validator()`：有 `response_model` 时是校验函数，否则为 None。
+fn read_response_validator(py: Python<'_>, route: &Bound<'_, PyAny>) -> PyResult<Option<PyCallable>> {
+    let validator = route.call_method0("response_validator")?;
+    if validator.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(PyCallable::new(py, validator)?))
 }

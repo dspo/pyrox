@@ -20,7 +20,7 @@ import pydantic
 
 
 __all__ = [
-    "compile_handler",
+    "compile_handler", "compile_response_model", "ResponseValidationError",
     "error_response",
     "ParameterError",
     "ValidationError",
@@ -547,4 +547,40 @@ def error_response(exc: BaseException) -> "Response":
         return JSONResponse({"error": "invalid_parameter", "detail": str(exc)}, status_code=400)
     if isinstance(exc, MissingParameter):
         return JSONResponse({"error": "missing_parameter", "detail": str(exc)}, status_code=400)
+    if isinstance(exc, ResponseValidationError):
+        return JSONResponse({"error": "response_validation_error", "detail": exc.errors}, status_code=500)
     raise exc
+
+
+# ---------------------------------------------------------------------------
+# 响应模型：校验 handler 的返回值
+# ---------------------------------------------------------------------------
+
+
+class ResponseValidationError(Exception):
+    """handler 的返回值不符合 ``response_model`` 的声明。"""
+
+    def __init__(self, model: Any, errors: list[dict[str, Any]]) -> None:
+        self.model = model
+        self.errors = errors
+        super().__init__(f"response does not match {getattr(model, '__name__', model)!r}: {errors[0] if errors else 'unknown'}")
+
+
+def compile_response_model(model: Any) -> Callable[[Any], Any]:
+    """把 ``response_model`` 编译成 ``validate(obj) -> dict``，在加载期调用。
+
+    Pydantic 模型、TypedDict、``list[T]`` 等 ``TypeAdapter`` 接受的类型都可以。
+    运行期：``validate_python(obj)`` 校验并过滤多余字段，``dump_python`` 转为可 JSON 序列化的字典。
+    校验失败抛 :class:`ResponseValidationError`，框架转为 500——服务端返回了不符合声明的数据，
+    是程序的 bug，不是客户端的错误。
+    """
+    adapter = pydantic.TypeAdapter(model)
+
+    def validate(obj: Any) -> Any:
+        try:
+            return adapter.dump_python(adapter.validate_python(obj), mode="json")
+        except pydantic.ValidationError as exc:
+            raise ResponseValidationError(model, exc.errors()) from None
+
+    validate.__name__ = f"response_model({getattr(model, '__name__', model)})"
+    return validate

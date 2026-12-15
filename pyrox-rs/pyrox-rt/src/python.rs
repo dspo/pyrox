@@ -104,6 +104,11 @@ impl PyCallable {
 }
 
 impl PyCallable {
+    /// 同步调用：用于校验函数之类不涉及 await 的 Python 函数。须在持有 GIL 时调用。
+    pub fn call_sync<'py>(&self, py: Python<'py>, arg: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        self.func.bind(py).call1((arg,))
+    }
+
     /// handler 的第一个参数是否命名为 `req`，此时传入 Request 代理对象。
     pub fn param_is_request(&self, py: Python<'_>) -> PyResult<bool> {
         let func = self.func.bind(py);

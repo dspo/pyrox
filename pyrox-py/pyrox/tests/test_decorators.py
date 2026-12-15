@@ -81,3 +81,48 @@ def test_app_include_with_prefix():
     app = App()
     app.include(router, prefix="/api")
     assert app.routes[0].paths == ["/api/me"]
+
+
+def test_response_model_validates_and_filters():
+    """response_model 校验返回值、过滤多余字段、转换类型；校验失败抛 ResponseValidationError。"""
+    from typing import Any
+
+    from pydantic import BaseModel
+
+    from pyrox.http import App, ResponseValidationError, Route
+
+    class Item(BaseModel):
+        name: str
+        price: float = 0.0
+
+    app = App()
+
+    @app.get("/item", response_model=Item)
+    async def item() -> dict:
+        return {"name": "apple", "price": "3.5", "secret": "dropped"}
+
+    route: Route = app.routes[0]
+    validate = route.response_validator()
+    assert validate is not None
+    assert validate({"name": "apple", "price": "3.5", "secret": "dropped"}) == {"name": "apple", "price": 3.5}
+    with pytest.raises(ResponseValidationError):
+        validate({"price": 1.0})  # 缺少 name
+
+
+def test_response_model_optional_for_list():
+    """response_model 接受 TypeAdapter 支持的类型，例如 list[Item]。"""
+    from pydantic import BaseModel
+
+    from pyrox.http import App
+
+    class Item(BaseModel):
+        name: str
+
+    app = App()
+
+    @app.get("/items", response_model=list[Item])
+    async def items() -> list[dict]:
+        return [{"name": "a", "x": 1}, {"name": "b"}]
+
+    validate = app.routes[0].response_validator()
+    assert validate([{"name": "a", "x": 1}, {"name": "b"}]) == [{"name": "a"}, {"name": "b"}]

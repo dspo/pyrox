@@ -131,7 +131,7 @@ impl PyroxService {
 
         let resp = match &*target.upstream {
             Upstream::Remote(cluster) => self.forward(req, cluster, &path, &query).await,
-            Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params, Python::attach(|py| ctx_state.clone_ref(py)), route.status_code).await,
+            Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params, Python::attach(|py| ctx_state.clone_ref(py)), &route).await,
             Upstream::Static(dir) => serve_static(dir, &path).await,
         };
         let resp = run_header_filters(&filters, &ctx_state, resp).await;
@@ -199,14 +199,14 @@ impl PyroxService {
         query: &str,
         path_params: HashMap<String, String>,
         ctx_state: Py<PyDict>,
-        status_code: u16,
+        route: &crate::topology::Route,
     ) -> Response<Body> {
         let span = tracing::info_span!(
             "pyrox.upstream.local",
             otel.kind = "client",
             otel.name = "pyrox.upstream.local"
         );
-        self.call_local_inner(local, req, path, query, path_params, ctx_state, status_code).instrument(span).await
+        self.call_local_inner(local, req, path, query, path_params, ctx_state, route).instrument(span).await
     }
 
     async fn call_local_inner(
@@ -217,8 +217,9 @@ impl PyroxService {
         query: &str,
         path_params: HashMap<String, String>,
         ctx_state: Py<PyDict>,
-        status_code: u16,
+        route: &crate::topology::Route,
     ) -> Response<Body> {
+        let status_code = route.status_code;
         let (parts, body) = req.into_parts();
         let traceparent = crate::telemetry::current_traceparent();
         tracing::info!(traceparent = ?traceparent, "调用 Python handler");
@@ -288,9 +289,14 @@ impl PyroxService {
                 builder.body(Body::from(body)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "无效的响应头"))
             }
             Ok(None) => {
+                // response_model：先校验并过滤多余字段，再序列化。校验失败是服务端 bug，返回 500。
                 let json = Python::attach(|py| -> PyResult<String> {
+                    let validated = match &route.response_validator {
+                        Some(validator) => validator.call_sync(py, obj.bind(py))?, 
+                        None => obj.bind(py).clone(),
+                    };
                     let json = py.import("json")?;
-                    let s: String = json.call_method1("dumps", (obj.bind(py),))?.extract()?;
+                    let s: String = json.call_method1("dumps", (validated,))?.extract()?;
                     Ok(s)
                 });
                 match json {
