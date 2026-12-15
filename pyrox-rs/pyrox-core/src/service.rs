@@ -296,8 +296,10 @@ impl PyroxService {
                         Some(validator) => validator.call_sync(py, obj.bind(py))?, 
                         None => obj.bind(py).clone(),
                     };
-                    let json = py.import("json")?;
-                    let s: String = json.call_method1("dumps", (validated,))?.extract()?;
+                    // pyrox._signature.dumps_json：datetime / UUID / Decimal / Enum / Pydantic 模型等
+                    // 自动转为 JSON 原生类型；原生类型直接走 json.dumps，没有额外开销。
+                    let dumps = py.import("pyrox._signature")?.getattr("dumps_json")?;
+                    let s: String = dumps.call1((validated,))?.extract()?;
                     Ok(s)
                 });
                 match json {
@@ -756,8 +758,8 @@ fn response_from_py(obj: &Py<PyAny>) -> Response<Body> {
             builder.body(Body::from(body)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "error=internal"))
         }
         _ => match Python::attach(|py| -> PyResult<String> {
-            let json = py.import("json")?;
-            let s: String = json.call_method1("dumps", (obj.bind(py),))?.extract()?;
+            let dumps = py.import("pyrox._signature")?.getattr("dumps_json")?;
+            let s: String = dumps.call1((obj.bind(py),))?.extract()?;
             Ok(s)
         }) {
             Ok(json) => Response::builder()

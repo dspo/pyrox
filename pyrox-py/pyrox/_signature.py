@@ -9,6 +9,11 @@ from __future__ import annotations
 
 import importlib
 import contextvars
+import uuid
+import json
+import enum
+import decimal
+import datetime
 from collections.abc import Mapping, Sequence  # noqa: E402
 import inspect
 import types
@@ -1010,3 +1015,57 @@ def compile_response_model(model: Any) -> Callable[[Any], Any]:
 
     validate.__name__ = f"response_model({getattr(model, '__name__', model)})"
     return validate
+
+
+# ---------------------------------------------------------------------------
+# JSON 序列化：把 Python 对象规范化为 JSON 原生类型
+# ---------------------------------------------------------------------------
+
+# json.dumps 直接支持的类型：快路径，不做任何转换。
+_JSON_NATIVE = (str, int, float, bool, type(None))
+
+
+def dumps_json(obj: Any) -> str:
+    """把 handler 的返回值序列化为 JSON，与 FastAPI 的 ``jsonable_encoder`` 对应。
+
+    ``datetime`` / ``date`` / ``time`` → ISO 8601 字符串；``UUID`` → str；``Decimal`` →
+    float（与 ``jsonable_encoder`` 一致，``str`` 会失去数值语义）；``Enum`` → 值；
+    ``set`` / ``frozenset`` / ``tuple`` → list；``bytes`` → 解码为 UTF-8 字符串；
+    Pydantic 模型 → ``model_dump(mode="json")``；有 ``__dict__`` 的对象 → 属性字典。
+    其他类型抛 ``TypeError``。
+
+    已经是 JSON 原生类型的值直接走 ``json.dumps``，没有额外开销；只有容器里出现非原生
+    类型时才递归转换。``ensure_ascii=False``：中文不转义。
+    """
+    try:
+        return json.dumps(obj, ensure_ascii=False)
+    except TypeError:
+        pass
+    return json.dumps(_normalize(obj), ensure_ascii=False)
+
+
+def _normalize(value: Any) -> Any:
+    if isinstance(value, _JSON_NATIVE):
+        return value
+    if isinstance(value, dict):
+        return {str(k) if not isinstance(k, str) else k: _normalize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_normalize(v) for v in value]
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, enum.Enum):
+        return _normalize(value.value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, pydantic.BaseModel):
+        return value.model_dump(mode="json")
+    if hasattr(value, "model_dump") and callable(value.model_dump):  # Pydantic 的 TypeAdapter 风格对象
+        return value.model_dump()
+    if hasattr(value, "__dict__"):
+        return {k: _normalize(v) for k, v in vars(value).items() if not k.startswith("_")}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
