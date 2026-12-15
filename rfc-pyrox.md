@@ -670,7 +670,6 @@ async def update_quota(
 
 - **Python 中间件**：用 Python 编写业务级中间件，接收 `Request` 对象与 `call_next`，在调用下游前后执行逻辑，支持热更新。它与 Rust 过滤器是两种不同的机制：Rust 过滤器是编译期确定的 Tower Layer，在请求进入 Python 之前拦截；Python 中间件运行在嵌入式 CPython 中，处理租户配额、审计这类业务逻辑。两者在 `Service` 中分层编排，Rust 过滤器在前，Python 中间件在后。
 - **流式响应钩子**：对 `text/event-stream` 这类流式响应提供逐块的异步回调，不把整个响应读入内存。回调收到的是只读的字节块，可以原样返回，也可以替换内容。
-- **装饰器语法糖**：`@app.post("/path", ...)`，在加载期展开为匿名的 Route → Service → Upstream.local。
 - **请求头的修改**：`req.set_header(...)`，供中间件向下游传递信息。
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
 
@@ -682,10 +681,6 @@ async def update_quota(
 
 #### 已完成的对齐项
 
-- **路由级依赖**：`@app.get(path, dependencies=[...])`、`Route(dependencies=[...])`、`Upstream.local(handler, dependencies=[...])` 与 `app.include(router, prefix=..., dependencies=[...])`。依赖在 handler 的参数之前执行，返回值丢弃，抛出异常则短路；`Route` 解析时把依赖合并进本地 upstream，从原函数重新编译 handler（`compile_handler(fn, dependencies=...)`），重复验证不会重复追加。
-- **异常处理器**：`@app.exception_handler(Exc)` 或 `@app.exception_handler(status_code)` 注册的处理器在 handler 或依赖抛出匹配的异常时生成响应。实现位于 Python 包装层：`pyrox._signature.apply_exception_handlers(wrapper, handlers)` 在已编译的 handler 之外再包一层，按 `type(exc).__mro__` 找最近的匹配类（更具体的子类优先），`int` 键匹配 `HTTPException.status_code`；处理器签名可以是 `handler(exc)` 或 `handler(exc, request)`，返回值走正常的响应转换。没有匹配的处理器时原样抛出，仍由引擎按 500 / `error_response` 处理。`App` 把已注册的处理器快照到每条路由的 `exception_handlers` 上，`include` 时叠加。
-- **无标记的 `list[T]` 查询参数**：`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 等价（见 4.1 节）。
-- **`CORSMiddleware`**：见 4.1 节的过滤器说明。
 
 ## 8. 可观测性
 
