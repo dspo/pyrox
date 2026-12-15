@@ -134,7 +134,7 @@ __all__ = [
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
     # 过滤器与依赖
-    "Filter", "CorsLayer", "CompressionLayer",
+    "Filter",
     # 应用与路由
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
     "StaticFiles", "WebSocket", "WebSocketDisconnect",
