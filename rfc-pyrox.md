@@ -703,6 +703,7 @@ async def update_quota(
 以下能力属于 RFC 规划的一部分，对应的阶段尚未实现，此处列出以便对齐接口：
 
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
+- **宿主的 whl 形态也改为不依赖 maturin**：`pyrox build -t whl` 对混合工程仍经 maturin 编译宿主 crate，要求根 `pyproject.toml` 带 `[tool.maturin]`。SDK 侧已经自己打 wheel（见 4.2.1），宿主侧应复用同一套：`cargo build` 出 `.so`，按 `[tool.maturin]` 等价的约定放到 `python/src/<宿主模块>/` 并打包。统一后 maturin 从 pyrox 的工具链中彻底移除，根 `pyproject.toml` 只剩 `[project]`。
 
 Python 中间件（`@app.middleware("http")` 与 `call_next`）不另设：`Filter` 的 `rewrite` / `access`（请求前，可短路）与 `header_filter` / `body_filter` / `log`（响应后修改与记录）已覆盖 `call_next` 前后的全部场景，按阶段命名也比 `call_next` 更清晰。转发到远程上游的请求头修改由过滤器 `rewrite` 阶段的 `ctx["set_headers"]` / `ctx["del_headers"]` 完成。
 
