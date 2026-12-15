@@ -97,30 +97,69 @@ impl Body {
     /// 解析 multipart/form-data：返回 ``(fields, files)``。
     /// `fields` 是文本字段的字典；`files` 是 `UploadFile` 的字典，按字段名索引，同名字段只保留第一个。
     /// 请求体不是 multipart 时抛出 ValueError。
+    /// 解析 multipart/form-data：返回 ``(fields, files)``。
+    ///
+    /// 流式解析：请求体的每一帧直接喂给 multer，文件部分逐块写入 :class:`UploadFile`（内存超过阈值后落盘），
+    /// 整个过程不把请求体完整放进内存，因此不受 ``bytes()`` / ``json()`` 的 16 MiB 上限约束。
+    /// 上限由 multer 的 ``Constraints`` 控制：整个请求 ``PYROX_UPLOAD_MAX_TOTAL``（默认 1 GiB）、
+    /// 单个部分 ``PYROX_UPLOAD_MAX_FILE``（默认 256 MiB）；文件与字段的数量各不超过 1000。
+    /// 超限抛 ``HTTPException(413)``。
+    ///
+    /// ``fields`` 是文本字段的字典；``files`` 是 ``{name: [UploadFile, ...]}``，同名的多个文件都在列表中。
     fn multipart<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         let content_type = self.content_type.clone();
         Ok(pyrox_rt::future_into_py(py, async move {
-            let bytes = inner.read().await.map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
             let boundary = multer::parse_boundary(content_type.as_deref().unwrap_or(""))
                 .map_err(|_| pyo3::exceptions::PyValueError::new_err("请求体不是 multipart/form-data，缺少 boundary"))?;
-            let mut fields = std::collections::HashMap::new();
-            let mut files: Vec<(String, UploadFile)> = Vec::new();
-            let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) });
-            let mut parser = multer::Multipart::new(stream, boundary);
-            while let Some(part) = parser.next_field().await.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))? {
+            // 从 pending 取出未消费的 Body，逐帧喂给 multer；不经过 BodyInner::read 的全量缓冲。
+            use futures_util::StreamExt;
+            let stream = {
+                let mut pending = inner.pending.lock().await;
+                match pending.take() {
+                    Some(body) => BodyFrameStream { inner: inner.clone(), body: Some(body) }.map(|r| r.map_err(std::io::Error::other)).boxed(),
+                    None => {
+                        // 已被 bytes()/json() 读过：用缓存的字节（受 16 MiB 上限约束的旧路径）。
+                        let cached = inner.bytes.get().cloned().unwrap_or_default();
+                        futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes::Bytes::from(cached)) }).boxed()
+                    }
+                }
+            };
+            let limits = upload_limits();
+            let constraints = multer::Constraints::new().size_limit(
+                multer::SizeLimit::new().whole_stream(limits.total).per_field(limits.per_part),
+            );
+            let mut parser = multer::Multipart::with_constraints(stream, boundary, constraints);
+            let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut files: Vec<(String, Vec<UploadFile>)> = Vec::new();
+            let mut n_fields = 0usize;
+            while let Some(mut part) = parser.next_field().await.map_err(upload_error)? {
                 let name = part.name().unwrap_or("").to_string();
                 if name.is_empty() {
                     continue;
                 }
                 let file_name = part.file_name().map(str::to_string);
-                let content_type = part.content_type().map(|s| s.to_string());
-                let data = part.bytes().await.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+                let part_type = part.content_type().map(|s| s.to_string());
                 if file_name.is_some() {
-                    let upload = UploadFile::from_part(file_name.unwrap_or_default(), content_type, data.to_vec())
-                        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("保存上传内容失败: {e}")))?;
-                    files.push((name.clone(), upload));
+                    if files.iter().map(|(_, v)| v.len()).sum::<usize>() >= limits.max_files {
+                        return Err(upload_too_large("too many files"));
+                    }
+                    // 逐块写入：内存里累积到阈值后落盘，之后继续追加到临时文件。
+                    let mut upload = UploadFile::empty(file_name.unwrap_or_default(), part_type);
+                    upload.spill_threshold = limits.memory;
+                    while let Some(chunk) = part.chunk().await.map_err(upload_error)? {
+                        upload.append_chunk(&chunk).map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("保存上传内容失败: {e}")))?;
+                    }
+                    match files.iter_mut().find(|(k, _)| *k == name) {
+                        Some((_, v)) => v.push(upload),
+                        None => files.push((name, vec![upload])),
+                    }
                 } else {
+                    n_fields += 1;
+                    if n_fields > limits.max_fields {
+                        return Err(upload_too_large("too many fields"));
+                    }
+                    let data = part.bytes().await.map_err(upload_error)?;
                     fields.entry(name).or_insert_with(|| String::from_utf8_lossy(&data).into_owned());
                 }
             }
@@ -131,10 +170,12 @@ impl Body {
                     fields_dict.set_item(k, v)?;
                 }
                 let files_dict = PyDict::new(py);
-                for (k, f) in files {
-                    if !files_dict.contains(k.as_str())? {
-                        files_dict.set_item(k, Py::new(py, f)?)?;
+                for (k, list) in files {
+                    let py_list = PyList::empty(py);
+                    for f in list {
+                        py_list.append(Py::new(py, f)?)?;
                     }
+                    files_dict.set_item(k, py_list)?;
                 }
                 out.set_item("fields", fields_dict)?;
                 out.set_item("files", files_dict)?;
@@ -157,17 +198,23 @@ impl Body {
 
 /// multipart/form-data 中的一个文件部分，与 FastAPI 的 ``UploadFile`` 对应。
 ///
-/// 内容是 spooled 的：小于 ``PYROX_UPLOAD_MAX_MEMORY``（默认 1 MiB）时放在内存，超过则写入临时文件，
-/// 大文件上传不会占等量内存。临时文件随对象 drop 自动删除。读取位置由 ``seek`` 控制，
-/// ``read`` 是异步的（``await file.read()``），与 FastAPI 一致。
+/// 内容是 spooled 的：小于阈值（默认 1 MiB，``PYROX_UPLOAD_MAX_MEMORY``）时放在内存，超过则写入临时文件，
+/// 随对象释放自动删除。上传过程中逐块写入，内存占用恒定。``await read()``、``await write()``、``seek()``
+/// 的语义与文件对象一致；``path()`` 给出临时文件路径，便于直接交给需要文件名的 SDK。
 #[pyclass]
 pub struct UploadFile {
     filename: String,
     content_type: Option<String>,
     size: std::sync::atomic::AtomicU64,
-    store: std::sync::Mutex<Spooled>,
-    /// 当前的读写位置。
-    pos: std::sync::Mutex<u64>,
+    /// 内容与当前读写位置放在同一把锁下。
+    inner: std::sync::Mutex<UploadInner>,
+    /// 超过这个字节数后落盘。
+    spill_threshold: usize,
+}
+
+struct UploadInner {
+    store: Spooled,
+    pos: u64,
 }
 
 /// 内存或临时文件中的内容。
@@ -177,7 +224,6 @@ enum Spooled {
 }
 
 impl Spooled {
-    /// 把内存内容写入临时文件（超过阈值时调用）。
     fn spill(&mut self) -> std::io::Result<()> {
         if let Spooled::Mem(data) = self {
             let mut f = tempfile::NamedTempFile::new()?;
@@ -187,7 +233,6 @@ impl Spooled {
         Ok(())
     }
 
-    /// 从 ``pos`` 开始读 ``len`` 字节到 ``buf``，返回实际读取的字节数。
     fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Spooled::Mem(data) => {
@@ -204,7 +249,6 @@ impl Spooled {
         }
     }
 
-    /// 从 ``pos`` 开始写入，返回写入后的位置。
     fn write_at(&mut self, pos: u64, data: &[u8]) -> std::io::Result<u64> {
         match self {
             Spooled::Mem(vec) => {
@@ -223,21 +267,53 @@ impl Spooled {
             }
         }
     }
+}
 
-    fn len(&self) -> u64 {
-        match self {
-            Spooled::Mem(v) => v.len() as u64,
-            Spooled::File(f) => f.as_file().metadata().map(|m| m.len()).unwrap_or(0),
-        }
+/// 上传的限制，环境变量可覆盖。
+struct UploadLimits {
+    /// 单个文件在内存中的上限，超过后落盘。
+    memory: usize,
+    /// 整个 multipart 请求的上限。
+    total: u64,
+    /// 单个部分（文件或字段）的上限。
+    per_part: u64,
+    max_files: usize,
+    max_fields: usize,
+}
+
+fn env_or(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn upload_limits() -> UploadLimits {
+    UploadLimits {
+        memory: env_or("PYROX_UPLOAD_MAX_MEMORY", 1024 * 1024) as usize,
+        total: env_or("PYROX_UPLOAD_MAX_TOTAL", 1024 * 1024 * 1024),
+        per_part: env_or("PYROX_UPLOAD_MAX_FILE", 256 * 1024 * 1024),
+        max_files: env_or("PYROX_UPLOAD_MAX_FILES", 1000) as usize,
+        max_fields: env_or("PYROX_UPLOAD_MAX_FIELDS", 1000) as usize,
     }
 }
 
-/// 超过这个大小的上传内容写入临时文件；环境变量 ``PYROX_UPLOAD_MAX_MEMORY`` 指定字节数。
-fn upload_memory_limit() -> usize {
-    std::env::var("PYROX_UPLOAD_MAX_MEMORY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1024 * 1024)
+/// 上传超过限制：构造 Python 侧的 ``HTTPException(413)``，由 ``error_response`` 转为响应。
+fn upload_too_large(what: &str) -> PyErr {
+    Python::attach(|py| -> PyResult<PyErr> {
+        let detail = pyo3::types::PyDict::new(py);
+        detail.set_item("error", "payload_too_large")?;
+        detail.set_item("detail", format!("上传内容超过限制: {what}"))?;
+        let exc = py.import("pyrox._signature")?.getattr("HTTPException")?;
+        let instance = exc.call1((413, detail))?;
+        Ok(PyErr::from_value(instance))
+    })
+    .unwrap_or_else(|e| e)
+}
+
+/// multer 的错误映射：超限转为 ``HTTPException(413)``，其他原样抛出。
+fn upload_error(e: multer::Error) -> PyErr {
+    match e {
+        multer::Error::FieldSizeExceeded { .. } | multer::Error::StreamSizeExceeded { .. } => upload_too_large("size"),
+        other => pyo3::exceptions::PyRuntimeError::new_err(other.to_string()),
+    }
 }
 
 #[pymethods]
@@ -263,11 +339,21 @@ impl UploadFile {
     /// 读取最多 ``size`` 字节（``-1`` 读到末尾），返回 bytes。``await file.read()``。
     #[pyo3(signature = (size = -1))]
     fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyAny>> {
-        // 返回已完成的 asyncio Future：handler 在事件循环线程上 await 它，接口与 FastAPI 一致。
         let value = self.read_sync(size).map_err(pyo3::exceptions::PyIOError::new_err)?;
-        let fut = py.import("asyncio")?.call_method0("get_running_loop")?.call_method0("create_future")?;
-        fut.call_method1("set_result", (pyo3::types::PyBytes::new(py, &value),))?;
-        Ok(fut)
+        Ok(resolved_future(py, pyo3::types::PyBytes::new(py, &value).into_any())?)
+    }
+
+    /// 读取到 ``buffer``（bytearray / memoryview），返回读取的字节数。``await file.readinto(buf)``。
+    fn readinto<'py>(&self, py: Python<'py>, buffer: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        // 目标是 bytearray / memoryview：先读出来再拷贝进去（read 返回 Vec，拷贝一次）。
+        let cap: usize = buffer.len()?.saturating_sub(0).max(0);
+        let data = self.read_sync(cap as i64).map_err(pyo3::exceptions::PyIOError::new_err)?;
+        let n = data.len();
+        if n > 0 {
+            let src = pyo3::types::PyBytes::new(py, &data);
+            buffer.call_method1("__setitem__", (pyo3::types::PySlice::new(py, 0, n as isize, 1), src))?;
+        }
+        Ok(resolved_future(py, pyo3::types::PyInt::new(py, n).into_any())?)
     }
 
     /// 读取全部内容（从当前位置到末尾），同步的便捷方法。
@@ -278,68 +364,136 @@ impl UploadFile {
     /// 写入数据，返回写入后的位置。``await file.write(b"...")``。
     fn write<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
         let n = self.write_sync(&data).map_err(pyo3::exceptions::PyIOError::new_err)?;
-        let fut = py.import("asyncio")?.call_method0("get_running_loop")?.call_method0("create_future")?;
-        fut.call_method1("set_result", (pyo3::types::PyInt::new(py, n),))?;
-        Ok(fut)
+        Ok(resolved_future(py, pyo3::types::PyInt::new(py, n).into_any())?)
     }
 
     /// 移动读写位置：``whence=0`` 开头、``1`` 当前、``2`` 末尾，返回新位置。
     #[pyo3(signature = (offset, whence = 0))]
     fn seek(&self, offset: i64, whence: i64) -> PyResult<u64> {
-        let mut pos = self.pos.lock().map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("UploadFile 锁中毒"))?;
+        let mut inner = self.inner.lock().map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("UploadFile 锁中毒"))?;
         let base = match whence {
             0 => 0,
-            1 => *pos as i64,
-            2 => self.size.load(std::sync::atomic::Ordering::Relaxed) as i64,
+            1 => inner.pos as i64,
+            2 => self.size() as i64,
             _ => return Err(pyo3::exceptions::PyValueError::new_err("whence 必须是 0、1 或 2")),
         };
         let new = base + offset;
         if new < 0 {
             return Err(pyo3::exceptions::PyValueError::new_err("negative seek position"));
         }
-        *pos = new as u64;
-        Ok(*pos)
+        inner.pos = new as u64;
+        Ok(inner.pos)
+    }
+
+    /// 临时文件的路径。内容还在内存时先落盘再返回，因此总是可用；便于直接交给需要文件名的 SDK。
+    pub fn path(&self) -> PyResult<String> {
+        let mut inner = self.inner.lock().map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("UploadFile 锁中毒"))?;
+        inner.store.spill().map_err(pyo3::exceptions::PyIOError::new_err)?;
+        match &inner.store {
+            Spooled::File(f) => Ok(f.path().to_string_lossy().into_owned()),
+            Spooled::Mem(_) => unreachable!("spill 之后一定是 File"),
+        }
     }
 }
 
 impl UploadFile {
-    /// 从 multipart 的一个部分构造：按阈值决定放内存还是临时文件。
-    pub fn from_part(filename: String, content_type: Option<String>, data: Vec<u8>) -> std::io::Result<Self> {
-        let store = if data.len() > upload_memory_limit() {
-            let mut store = Spooled::Mem(data);
-            store.spill()?;
-            store
-        } else {
-            Spooled::Mem(data)
-        };
-        let size = store.len();
-        Ok(UploadFile { filename, content_type, size: std::sync::atomic::AtomicU64::new(size), store: std::sync::Mutex::new(store), pos: std::sync::Mutex::new(0) })
+    /// 空的 UploadFile，后续用 ``append_chunk`` 逐块填充。
+    fn empty(filename: String, content_type: Option<String>) -> Self {
+        UploadFile {
+            filename,
+            content_type,
+            size: std::sync::atomic::AtomicU64::new(0),
+            inner: std::sync::Mutex::new(UploadInner { store: Spooled::Mem(Vec::new()), pos: 0 }),
+            spill_threshold: upload_limits().memory,
+        }
+    }
+
+    /// 追加一块内容；超过阈值时落盘。
+    fn append_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let len = inner.store.len();
+        inner.store.write_at(len, chunk)?;
+        if len + chunk.len() as u64 > self.spill_threshold as u64 {
+            inner.store.spill()?;
+        }
+        self.size.store(len + chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn read_sync(&self, size: i64) -> std::io::Result<Vec<u8>> {
-        let mut store = self.store.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
-        let mut pos = self.pos.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
-        let remaining = self.size.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(*pos);
+        let mut inner = self.inner.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let remaining = self.size().saturating_sub(inner.pos);
         let n = if size < 0 { remaining as usize } else { (size as usize).min(remaining as usize) };
         let mut buf = vec![0u8; n];
-        let read = store.read_at(*pos, &mut buf)?;
+        let pos = inner.pos;
+        let read = inner.store.read_at(pos, &mut buf)?;
         buf.truncate(read);
-        *pos += read as u64;
+        inner.pos += read as u64;
         Ok(buf)
     }
 
+    fn read_sync_into(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut inner = self.inner.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let pos = inner.pos;
+        let read = inner.store.read_at(pos, buf)?;
+        inner.pos += read as u64;
+        Ok(read)
+    }
+
     fn write_sync(&self, data: &[u8]) -> std::io::Result<u64> {
-        let mut store = self.store.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
-        let mut pos = self.pos.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
-        let new_pos = store.write_at(*pos, data)?;
-        *pos = new_pos;
-        if new_pos > self.size.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut inner = self.inner.lock().map_err(|_| std::io::Error::other("UploadFile 锁中毒"))?;
+        let pos = inner.pos;
+        let new_pos = inner.store.write_at(pos, data)?;
+        inner.pos = new_pos;
+        if new_pos > self.size() {
             self.size.store(new_pos, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.size.load(std::sync::atomic::Ordering::Relaxed) > upload_memory_limit() as u64 {
-            store.spill()?;
+        if self.size() > self.spill_threshold as u64 {
+            inner.store.spill()?;
         }
         Ok(new_pos)
+    }
+}
+
+impl Spooled {
+    fn len(&self) -> u64 {
+        match self {
+            Spooled::Mem(v) => v.len() as u64,
+            Spooled::File(f) => f.as_file().metadata().map(|m| m.len()).unwrap_or(0),
+        }
+    }
+}
+
+/// 已完成的 asyncio Future：handler 在事件循环线程上 await 它，接口与 FastAPI 一致。
+fn resolved_future<'py>(py: Python<'py>, value: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let fut = py.import("asyncio")?.call_method0("get_running_loop")?.call_method0("create_future")?;
+    fut.call_method1("set_result", (value,))?;
+    Ok(fut)
+}
+
+/// 请求体的帧流：逐帧产出数据帧，供 multer 直接消费，不把整个请求体放进内存。
+struct BodyFrameStream {
+    inner: std::sync::Arc<BodyInner>,
+    body: Option<axum::body::Body>,
+}
+
+impl futures_util::Stream for BodyFrameStream {
+    type Item = Result<bytes::Bytes, String>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(body) = this.body.as_mut() else { return std::task::Poll::Ready(None) };
+        match <axum::body::Body as http_body::Body>::poll_frame(std::pin::Pin::new(body), cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                std::task::Poll::Ready(Some(Ok(frame.into_data().unwrap_or_default())))
+            }
+            std::task::Poll::Ready(Some(Err(e))) => {
+                this.inner.disconnected.store(true, std::sync::atomic::Ordering::Release);
+                std::task::Poll::Ready(Some(Err(e.to_string())))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 

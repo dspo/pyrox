@@ -48,6 +48,7 @@ futures-util = "0.3.34"
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 bytes = "1.12.2"
 tempfile = "3.27.0"
+http-body = "1"
 
 [dev-dependencies]
 # 测试路由匹配时直接用 Axum 的前缀树（matchit），验证 Python 声明的路径与 Axum 的语义一致。
