@@ -59,8 +59,9 @@ myapp/
 | 组 | 符号 |
 |---|---|
 | 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig` |
-| 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTTPError` |
-| 过滤器、依赖、追踪 | `Filter`、`Depends`、`state`、`Header`、`span`、`current_trace_id` |
+| 请求与响应 | `Request`、`Response`、`JSONResponse`、`RedirectResponse`、`HTTPException` |
+| 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Depends` |
+| 过滤器与追踪 | `Filter`、`state`、`span`、`current_trace_id` |
 
 顶层 `pyrox` 不导出任何符号。
 
