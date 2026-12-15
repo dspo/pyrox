@@ -687,6 +687,7 @@ async def update_quota(
 - **Python 中间件**：用 Python 编写业务级中间件，接收 `Request` 对象与 `call_next`，在调用下游前后执行逻辑，支持热更新。它与 Rust 过滤器是两种不同的机制：Rust 过滤器是编译期确定的 Tower Layer，在请求进入 Python 之前拦截；Python 中间件运行在嵌入式 CPython 中，处理租户配额、审计这类业务逻辑。两者在 `Service` 中分层编排，Rust 过滤器在前，Python 中间件在后。
 - **请求头的修改**：`req.set_header(...)`，供中间件向下游传递信息。
 - **生命周期钩子**：`@app.on_startup` 与 `@app.on_shutdown`。
+- **SDK 的 Python 包生成到项目级 `python/` 目录**：`#[pyrox::sdk]` 目前把 `python/<module>/` 生成到 `crates/<sdk>/` 下，与 Rust 源码混在一起，且生成物容易被提交进 git（xmj-mt 曾提交了 `.pyi` 与本机构建的 `.so`）。应改为生成到 workspace 根的 `python/<module>/`——与 `app/`（业务代码）、`crates/`（Rust）并列，职责清晰，整个目录加入 `.gitignore`。宏通过 `[package.metadata.pyrox] python-source` 读取（默认向上找 workspace 根的 `python/`），maturin 的 `python-source` 指向同一路径；`import <module>` 来自 `site-packages`（`cargo pyrox develop` 安装），与生成位置无关。涉及宏、`pyrox develop`、`pyrox init` 模板、xmj-mt 的目录与 CI。
 
 #### 对齐 FastAPI 的待办
 
