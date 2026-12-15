@@ -5,8 +5,7 @@ dist/
 target/
 .mt-token.json
 
-# SDK 的生成物：#[pyrox::sdk] 在编译时写出的存根与 maturin 构建的扩展模块。
-# python/<module>/ 下的 .pyi 由宏生成，.so 由 maturin build 生成，都不要提交。
-crates/*/python/**/*.pyi
-crates/*/python/**/_native*.so
-crates/*/python/**/_native*/
+# SDK 的生成物：crates/<sdk>/python/ 整个目录由工具链生成，开发者只写 src/。
+# #[pyrox::sdk] 在编译时写出 python/<module>/ 下的全部 .py 与 .pyi，
+# maturin build 生成 _native.cpython-*.so。都不要提交。
+crates/*/python/

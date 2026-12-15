@@ -32,7 +32,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from pyrox._signature import Headers, dumps_json
 from pyrox.http import App, GatewayConfig
@@ -310,6 +310,14 @@ class Response:
         return f"<pyrox.testing.Response [{self.status_code}]>"
 
 
+def _quote_url(url: str) -> str:
+    """编码路径与查询串中的非 ASCII、空格等字符；已有的 ``%XX`` 保持不变，去掉不发给服务端的 fragment。"""
+    parts = urlsplit(url)
+    path = quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="=&%+/?:@!$'()*,;-._~")
+    return urlunsplit((parts.scheme, parts.netloc, path, query, ""))
+
+
 def _to_config(app_or_config: Any) -> GatewayConfig:
     if isinstance(app_or_config, GatewayConfig):
         return app_or_config
@@ -341,8 +349,8 @@ class Client:
         config_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         config = _to_config(app_or_config)
-        loop_runner = _get_loop()
         core = _engine()
+        loop_runner = _get_loop()
         directory = os.fspath(config_dir) if config_dir is not None else os.getcwd()
         self._engine = core.Client(config, directory, loop_runner.loop)
         self._loop = loop_runner
@@ -483,7 +491,7 @@ class Client:
             query = urlencode(_flatten_pairs(params))
             if query:
                 url = f"{url}&{query}" if "?" in url else f"{url}?{query}"
-        return url
+        return _quote_url(url)
 
     def _save_cookies(self, response: Response) -> None:
         for raw in response.headers.get_list("set-cookie"):

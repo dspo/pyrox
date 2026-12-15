@@ -82,7 +82,14 @@ impl EngineClient {
         };
         let topology = pyo3_async_runtimes::tokio::get_runtime().block_on(pyo3_async_runtimes::tokio::scope(
             locals,
-            async move { Python::attach(|py| read_config(py, config.bind(py), &dir)) },
+            async move {
+                Python::attach(|py| {
+                    // handler 运行期通过 pyrox_host 读写请求上下文与跨请求状态；测试进程里没有
+                    // Engine::serve 的初始化流程，这里补上（幂等，多个 Client 共享同一个宿主模块）。
+                    pyrox_rt::runtime::install_host_module(py)?;
+                    read_config(py, config.bind(py), &dir)
+                })
+            },
         ))?;
         let service = build_service(topology.clone());
         Ok(Self { topology: Arc::new(topology), service })
@@ -155,7 +162,10 @@ pub fn dispatch(
     let slot: Arc<std::sync::Mutex<Option<Outcome>>> = Arc::new(std::sync::Mutex::new(None));
     let slot_in = slot.clone();
     let fut = async move {
-        let outcome = match Python::attach(|py| source.load(py)) {
+        let outcome = match Python::attach(|py| {
+            pyrox_rt::runtime::install_host_module(py)?;
+            source.load(py)
+        }) {
             Ok(topology) => {
                 let topology = Arc::new(topology);
                 let service = build_service((*topology).clone());

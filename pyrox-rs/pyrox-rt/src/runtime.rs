@@ -110,13 +110,26 @@ where
 
 /// 把宿主模块 `pyrox_host` 注册到 `sys.modules`。它提供 `persistent_state` 与 `run`。
 /// 源码在编译期内嵌，业务代码通过 `from pyrox_host import get_state` 使用。
-fn install_host_module(py: Python<'_>) -> PyResult<()> {
+///
+/// 已经注册过时不重复创建：同一进程里的多个测试客户端需要共享同一个宿主模块
+/// （`get_state` 的持久状态与 `REQUEST_CONTEXT` 变量都挂在模块上）。
+pub fn install_host_module(py: Python<'_>) -> PyResult<()> {
     use std::ffi::CString;
+    let sys = py.import("sys")?;
+    let modules = sys.getattr("modules")?;
+    let modules_dict = modules.cast::<pyo3::types::PyDict>()?;
+    // 只看键是否存在不够：``pyrox_host`` 的类型存根目录在 site-packages 里是一个可导入的
+    // 空命名空间包，纯 Python 单测可能已经把它导入并缓存到了 sys.modules。这种空模块没有
+    // REQUEST_CONTEXT，需要替换成引擎的真正实现。
+    if let Some(existing) = modules_dict.get_item("pyrox_host")? {
+        if existing.hasattr("REQUEST_CONTEXT")? {
+            return Ok(());
+        }
+    }
     let src = CString::new(include_str!("host_module.py")).unwrap();
     let name = CString::new("pyrox_host").unwrap();
     let m = pyo3::types::PyModule::from_code(py, &src, &name, &name)?;
-    let sys = py.import("sys")?;
-    sys.getattr("modules")?.set_item("pyrox_host", m)?;
+    modules_dict.set_item("pyrox_host", m)?;
     Ok(())
 }
 

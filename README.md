@@ -325,6 +325,31 @@ app = App(filters=[CorsLayer(
 
 过滤链上有 `access` 阶段的过滤器时，引擎会为路由补注册 `OPTIONS` 方法，预检请求才能到达过滤器（否则 Axum 在过滤器之前就返回 405）。
 
+## 测试
+
+`pyrox.testing.Client` 在进程内把 HTTP 请求分发给引擎，不开端口、不起进程、不注册热重载，对标 FastAPI 的 `TestClient`。它不是测试框架，用 pytest、unittest 写断言即可：
+
+```python
+from pyrox.testing import Client
+from app.handlers import app
+
+client = Client(app)                                  # 加载一次拓扑，后续请求复用
+r = client.get("/api/goods?limit=5", cookies={"xmj_session": token})
+assert r.status_code == 200
+assert r.json()["items"][0]["name"] == "..."
+
+r = client.post("/api/login", json={"phone": "139000000", "password": "xmj123456"})
+assert "xmj_session" in r.cookies
+```
+
+- `Client(app)` 从 `App` 实例读取 `routes` / `cors` / `compress` 构造拓扑，不需要 `gateway_config.py`；`Client(gateway_config)` 也接受 `GatewayConfig`（需要 `Service`、静态文件等时用）。`config_dir=` 指定静态目录相对路径的基准目录（默认当前工作目录），`base_url=` 是请求前缀与默认 `Host`（默认 `http://testserver`）。
+- `request()` / `get()` / `post()` / `put()` / `patch()` / `delete()` / `head()` / `options()` 支持 `params`、`headers`、`cookies`、`json`、`data`、`files`、`content`；`files={"file": ("a.txt", b"abc")}` 编码为 `multipart/form-data`，handler 收到 `UploadFile`。
+- 返回的 `Response` 有 `status_code`、`headers`（与 `pyrox.http.Headers` 同一类型：大小写不敏感、`get_list` 取同名多值、`multi_items` 取全部对）、`text`、`content`、`json()` 与 `cookies`。流式响应（`StreamingResponse` / `FileResponse`）会完整读完再返回。
+- 会话 Cookie：响应里的 `Set-Cookie` 自动保存到 `client.cookies`，后续请求自动带上；本次请求的 `cookies=` 可覆盖同名会话 Cookie（与 `requests.Session` / `httpx.Client` 的语义一致）。
+- 请求走与真实请求完全相同的分发链路：Axum 路由匹配、过滤器、依赖注入（含 `yield` 依赖清理）、`BackgroundTasks`、`response_model`、异常处理器、`HTTPException(headers)`、CORS 与压缩层。`BackgroundTasks` 的任务在 `request()` 返回后继续在后台事件循环上执行，需要等待其完成时调用 `client.wait_for_background_tasks()`。
+- 第一版不支持 WebSocket 与 `Upstream.remote`：命中时抛 `NotImplementedError`。
+- 测试数据库的隔离由测试框架负责（例如 Django + `pytest-django`）。`Client` 加载拓扑时会导入 handler 模块并执行其中的初始化代码（如 `runtime.ensure_django()` 连接数据库），请先把 `DATABASE_URL` 指向测试库。
+
 ## 用 Rust 写 SDK
 
 性能敏感的部分用 Rust 实现，通过 `#[pyrox::sdk]` 暴露给 Python。开发者只写纯 Rust 的方法，PyO3 的细节由宏处理。

@@ -36,6 +36,9 @@ class ParamMarker:
     __slots__ = ("alias", "constraints", "default_factory", "_adapter", "_constraint")
 
     def __init__(self, alias: str | None = None, *, default_factory: Callable[[], Any] | None = None, **constraints: Any) -> None:
+        # ``Query(...)`` / ``File(...)`` 是 FastAPI 的必填写法：省略号不是别名。
+        if alias is Ellipsis:
+            alias = None
         self.alias = alias
         self.constraints = constraints
         self.default_factory = default_factory
