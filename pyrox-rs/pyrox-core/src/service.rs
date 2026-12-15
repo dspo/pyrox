@@ -686,13 +686,16 @@ async fn call_hook(
 }
 
 /// `header_filter(ctx, response)`：可修改响应头。
+///
+/// 过滤器在 `ctx["response_headers"]` 上修改；返回 `None` 或返回 ctx 都可以（返回的 ctx 优先）。
+/// 多个过滤器依次执行，后一个看到的是前一个修改后的响应头。
 async fn run_header_filters(filters: &[&Filter], ctx_state: &Py<PyDict>, mut resp: Response<Body>) -> Response<Body> {
     let hooks: Vec<&pyrox_rt::PyCallable> = filters.iter().filter_map(|f| f.hooks.header_filter.as_ref()).collect();
     if hooks.is_empty() {
         return resp;
     }
     let status = resp.status();
-    let headers: Vec<(String, String)> = resp.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+    let mut headers: Vec<(String, String)> = resp.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
     for hook in hooks {
         let args = Python::attach(|py| -> PyResult<Py<PyAny>> {
             let list = filter_ctx(py, ctx_state, None, "", "", &HashMap::new())?;
@@ -706,10 +709,15 @@ async fn run_header_filters(filters: &[&Filter], ctx_state: &Py<PyDict>, mut res
             Ok(list)
         });
         let Ok(args) = args else { continue };
+        let ctx = Python::attach(|py| -> PyResult<Py<PyAny>> { Ok(args.bind(py).get_item(0)?.unbind()) });
+        let Ok(ctx) = ctx else { continue };
         let Ok(obj) = hook.call_with_context_pyerr(args, vec![]).await else { continue };
-        // 过滤器返回的 ctx 中若带有 response_headers，用它替换响应头。
+        // 过滤器返回 ctx 时读它上面的 response_headers；返回 None 时读传入的 ctx（原地修改）。
+        let source = Python::attach(|py| -> Py<PyAny> {
+            if obj.is_none(py) { ctx.clone_ref(py).into_any() } else { obj.clone_ref(py) }
+        });
         let new_headers = Python::attach(|py| -> PyResult<Option<Vec<(String, String)>>> {
-            let h = obj.bind(py).get_item("response_headers")?;
+            let h = source.bind(py).get_item("response_headers")?;
             if h.is_none() {
                 return Ok(None);
             }
@@ -718,11 +726,12 @@ async fn run_header_filters(filters: &[&Filter], ctx_state: &Py<PyDict>, mut res
         if let Ok(Some(new_headers)) = new_headers {
             let headers_mut = resp.headers_mut();
             headers_mut.clear();
-            for (k, v) in new_headers {
-                if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            for (k, v) in &new_headers {
+                if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
                     headers_mut.insert(name, val);
                 }
             }
+            headers = new_headers;
         }
     }
     resp
@@ -795,6 +804,12 @@ fn build_router(topo: &Arc<Topology>, svc: &Arc<PyroxService>) -> axum::Router {
                 }
                 if methods.iter().any(|m| *m == axum::http::Method::GET) && !methods.iter().any(|m| *m == axum::http::Method::HEAD) {
                     mr = mr.on(axum::routing::MethodFilter::HEAD, make());
+                }
+                // CORS 预检（OPTIONS + Access-Control-Request-Method）必须到达 access 阶段的过滤器：
+                // 过滤链上有 access 钩子而路由未声明 OPTIONS 时补注册，否则 Axum 在过滤器之前就返回 405。
+                let has_access = topo.global_filters.iter().chain(route.service.filters.iter()).chain(route.filters.iter()).any(|f| f.hooks.access.is_some());
+                if has_access && !methods.iter().any(|m| *m == axum::http::Method::OPTIONS) {
+                    mr = mr.on(axum::routing::MethodFilter::OPTIONS, make());
                 }
             }
             for axum_path in &axum_paths {

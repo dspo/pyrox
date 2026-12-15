@@ -1,14 +1,15 @@
 """引擎与 Python 之间的契约，由 Rust 引擎在加载期调用。业务代码不直接使用。
 
-公开的符号是 ``compile_handler`` 与 ``error_response``，以及 ``ParameterError`` 体系：
-Rust 侧在导入 handler 后调用 ``compile_handler`` 把它包装成接收 ``req`` 的函数，
-在参数提取失败时用 ``error_response`` 生成 400 / 422 响应。
+公开的符号是 ``compile_handler``、``apply_exception_handlers`` 与 ``error_response``，以及
+``ParameterError`` 体系：Rust 侧在导入 handler 后调用 ``compile_handler`` 把它包装成接收 ``req`` 的函数，
+在参数提取失败时用 ``error_response`` 生成 400 / 422 响应；``apply_exception_handlers`` 在已编译的
+handler 之外包一层，让 ``@app.exception_handler`` 注册的处理器在 Python 包装层生效。
 """
 from __future__ import annotations
 
 import importlib
 import contextvars
-from collections.abc import Sequence  # noqa: E402
+from collections.abc import Mapping, Sequence  # noqa: E402
 import inspect
 import types
 import typing
@@ -23,6 +24,7 @@ import pydantic
 
 __all__ = [
     "compile_handler", "compile_response_model", "ResponseValidationError",
+    "apply_exception_handlers",
     "error_response",
     "ParameterError",
     "ValidationError",
@@ -529,6 +531,11 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
         return _step_body(annotation)
 
     # 3 / 5. 路径参数与查询参数：基础类型注解，或没有注解但有默认值
+    # 没有标记的序列注解（``tags: list[str] = []``）：按多值查询参数处理，与写了 ``Query()`` 一致。
+    if _sequence_origin(annotation) is not None:
+        marker = Query()
+        marker.bind(annotation)
+        return _step_param(name, annotation, has_default, default, marker)
     if _is_primitive(annotation):
         return _step_param(name, annotation, has_default, default)
     if annotation is _EMPTY and has_default:
@@ -599,6 +606,97 @@ def _has_generator_dependency(steps: tuple) -> bool:
         if gen:
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# 异常处理器
+# ---------------------------------------------------------------------------
+
+
+def _handler_takes_request(handler: Callable) -> bool:
+    """异常处理器是否声明了第二个位置参数 ``request``：``handler(exc)`` 或 ``handler(exc, request)``。"""
+    try:
+        params = [
+            p for p in inspect.signature(handler).parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+    except (TypeError, ValueError):
+        return False
+    return len(params) >= 2
+
+
+def _build_exception_lookup(handlers: Mapping[Any, Callable]) -> tuple[tuple[Any, ...], ...]:
+    """把 ``{异常类或状态码: handler}`` 在加载期整理成两张查找表。
+
+    返回 ``(类处理器, 状态码处理器)``：前者按 MRO 匹配，后者按 ``HTTPException.status_code`` 匹配。
+    每一项是 ``(键, handler, 是否接收 request)``。类处理器按 MRO 深度降序排，子类总在父类之前。
+    键与处理器的合法性在这里检查，配置错误在启动时暴露。
+    """
+    by_type: list[tuple[type, Callable, bool]] = []
+    by_status: list[tuple[int, Callable, bool]] = []
+    for key, handler in handlers.items():
+        if not callable(handler):
+            raise SignatureError(f"exception handler for {key!r} must be callable, got {handler!r}")
+        takes_request = _handler_takes_request(handler)
+        if isinstance(key, int) and not isinstance(key, bool):
+            by_status.append((key, handler, takes_request))
+        elif isinstance(key, type) and issubclass(key, BaseException):
+            by_type.append((key, handler, takes_request))
+        else:
+            raise SignatureError(f"exception handler key must be an exception class or an int status code, got {key!r}")
+    by_type.sort(key=lambda item: len(item[0].__mro__), reverse=True)
+    return tuple(by_type), tuple(by_status)
+
+
+async def _call_exception_handler(handler: Callable, exc: BaseException, req: Any, takes_request: bool) -> Any:
+    result = handler(exc, req) if takes_request else handler(exc)
+    return await result if inspect.isawaitable(result) else result
+
+
+def apply_exception_handlers(wrapper: types.FunctionType, handlers: Mapping[Any, Callable]) -> types.FunctionType:
+    """在已编译的 handler 之外再包一层异常处理：``@app.exception_handler`` 注册的处理器在这里生效。
+
+    ``handlers`` 是 ``{异常类或状态码: handler}``。包装函数在 ``await wrapper(req)`` 外捕获
+    异常：
+
+    - 类键按 ``type(exc).__mro__`` 找最近的匹配类（更具体的子类优先）；
+    - ``int`` 键匹配 ``HTTPException.status_code``；
+    - 处理器签名可以是 ``handler(exc)`` 或 ``handler(exc, request)``，同步或 async，返回值走
+      正常的响应转换（字典序列化为 JSON，``Response`` 对象按其内容构造）；
+    - 没有匹配的处理器时原样抛出，由引擎按 500 处理（``ParameterError`` 仍走 ``error_response``）。
+
+    处理器本身抛出的异常向上传递，不会再次进入处理器查找（避免递归）。
+    ``handlers`` 为空时原样返回 ``wrapper``。
+    """
+    if not handlers:
+        return wrapper
+    # 幂等：已经用同一组处理器包装过（重新验证已构造的模型时）则原样返回。
+    if getattr(wrapper, "__pyrox_exception_handlers__", None) is not None and wrapper.__pyrox_exception_handlers__ == handlers:
+        return wrapper
+    by_type, by_status = _build_exception_lookup(handlers)
+
+    async def wrapper_with_handlers(req):  # noqa: ANN001 - 引擎按位置传入
+        try:
+            return await wrapper(req)
+        except BaseException as exc:  # noqa: BLE001 - 按注册的异常类匹配，包括业务异常的基类
+            for cls, handler, takes_request in by_type:
+                if isinstance(exc, cls):
+                    return await _call_exception_handler(handler, exc, req, takes_request)
+            status = getattr(exc, "status_code", None)
+            if isinstance(status, int):
+                for code, handler, takes_request in by_status:
+                    if code == status:
+                        return await _call_exception_handler(handler, exc, req, takes_request)
+            raise
+
+    wrapper_with_handlers.__name__ = getattr(wrapper, "__name__", "handler")
+    wrapper_with_handlers.__qualname__ = getattr(wrapper, "__qualname__", "handler")
+    wrapper_with_handlers.__doc__ = getattr(wrapper, "__doc__", None)
+    # 保持引擎契约：原函数与 steps 仍可从包装函数上读到，compile_handler 对它幂等。
+    wrapper_with_handlers.__pyrox_original__ = getattr(wrapper, "__pyrox_original__", wrapper)
+    wrapper_with_handlers.__pyrox_steps__ = getattr(wrapper, "__pyrox_steps__", ())
+    wrapper_with_handlers.__pyrox_exception_handlers__ = handlers
+    return wrapper_with_handlers
 
 
 def _compile_callable(fn: types.FunctionType, role: str, *, route_dependencies: Sequence[DependsMarker] = ()) -> types.FunctionType:

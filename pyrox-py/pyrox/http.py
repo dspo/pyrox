@@ -20,9 +20,10 @@ import logging
 import os
 import re
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from pyrox._signature import (
     Headers,
@@ -35,6 +36,7 @@ from pyrox._signature import (
     ParameterError,
     SignatureError,
     ValidationError,
+    apply_exception_handlers,
     compile_handler,
     compile_response_model,
     error_response,
@@ -67,7 +69,7 @@ __all__ = [
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
     # 过滤器与依赖
-    "Filter",
+    "Filter", "CORSMiddleware",
     # 应用与路由
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
     # 依赖
@@ -80,7 +82,7 @@ __all__ = [
     # 错误
     "HTTPError", "ParameterError", "ValidationError", "InvalidParameter", "MissingParameter", "SignatureError",
     # 引擎契约的重导出，便于从一处访问
-    "compile_handler", "error_response",
+    "compile_handler", "apply_exception_handlers", "error_response",
 ]
 
 
@@ -213,6 +215,9 @@ class Filter(BaseModel):
     传入一个 Python 对象（通常是实例），框架在加载期读取它按阶段命名的方法：
     rewrite、access、balancer、header_filter、body_filter、log。没有实现的方法不被调用。
 
+    rewrite 与 access 返回 ``Response`` 时请求立即结束；header_filter 在 ``ctx["response_headers"]``
+    上增删响应头（``ctx["response_status"]`` 是状态码），返回 None 或返回 ctx 都可以。
+
     ``priority`` 数值大的先执行；作用域之间固定为：全局 → Service → Route。
     """
 
@@ -238,6 +243,128 @@ class Filter(BaseModel):
 
 
 
+class CORSMiddleware:
+    """跨源资源共享，与 FastAPI 的 ``CORSMiddleware`` 同名同参；在 pyrox 里是一个 ``Filter``。
+
+    用法：``app = App(filters=[CORSMiddleware(allow_origins=["https://x.com"])])``，或挂在单条路由上
+    ``@get("/api", filters=[CORSMiddleware(allow_origins=["*"])])``。``App(filters=[...])`` 里的裸对象
+    会自动包装为 ``Filter(obj=...)``，因此不需要自己写 ``Filter(obj=CORSMiddleware(...))``。
+
+    - **预检**：``OPTIONS`` 且带 ``Access-Control-Request-Method`` 头的请求在 ``access`` 阶段直接返回
+      204 与全部 CORS 头，不进入 handler；
+    - **实际请求**：在 ``header_filter`` 阶段加 ``Access-Control-Allow-Origin``。``allow_origins``
+      不是 ``["*"]`` 时回显请求的 ``Origin`` 并加 ``Vary: Origin``；``allow_credentials=True`` 时加
+      ``Access-Control-Allow-Credentials: true``。
+
+    ``allow_origins`` 支持 ``*``、精确的 origin（``https://x.com``）与 ``https://*.example.com`` 形式的通配符。
+    """
+
+    def __init__(
+        self,
+        *,
+        allow_origins: Sequence[str] = (),
+        allow_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"),
+        allow_headers: Sequence[str] = (),
+        allow_credentials: bool = False,
+        max_age: int | None = 600,
+        expose_headers: Sequence[str] = (),
+    ) -> None:
+        self.allow_origins = [o.lower() for o in allow_origins]
+        self.allow_methods = [m.upper() for m in allow_methods]
+        self.allow_headers = [h.lower() for h in allow_headers]
+        self.allow_credentials = allow_credentials
+        self.max_age = max_age
+        self.expose_headers = list(expose_headers)
+        self._allow_all = "*" in self.allow_origins
+        self._wildcards = [o for o in self.allow_origins if "*" in o]
+        # 与 Starlette 一致：allow_methods 为 ["*"] 表示全部方法；allow_headers 为空表示允许全部请求头
+        # （预检时回显 Access-Control-Request-Headers）。
+        self._allow_all_methods = "*" in self.allow_methods
+        self._allow_all_headers = not self.allow_headers or "*" in self.allow_headers
+
+    def origin_allowed(self, origin: str | None) -> bool:
+        """请求的 ``Origin`` 是否在 ``allow_origins`` 之内。"""
+        if not origin:
+            return False
+        origin = origin.lower()
+        if self._allow_all:
+            return True
+        if origin in self.allow_origins:
+            return True
+        # 通配符：``https://*.example.com`` 匹配 ``https://a.example.com``，不匹配 ``https://example.com``。
+        for pattern in self._wildcards:
+            prefix, _, suffix = pattern.partition("*")
+            if origin.startswith(prefix) and origin.endswith(suffix) and len(origin) > len(prefix) + len(suffix):
+                return True
+        return False
+
+    def allow_origin_value(self, origin: str | None) -> str:
+        """``Access-Control-Allow-Origin`` 的值：全部允许且不带凭据时为 ``*``，否则回显 Origin。"""
+        if self._allow_all and not self.allow_credentials:
+            return "*"
+        return origin or ""
+
+    def preflight_headers(self, req_method: str, request_headers: str | None) -> dict[str, str]:
+        """预检响应头：允许的方法、请求头与缓存时间。
+
+        请求的方法或请求头不在允许列表内时不返回对应的 Allow-* 头（浏览器据此拒绝），与 Starlette 一致。
+        """
+        headers: dict[str, str] = {}
+        methods = {m.strip().upper() for m in req_method.split(",") if m.strip()}
+        if not self._allow_all_methods and not methods <= set(self.allow_methods):
+            return headers
+        # 全部方法允许时回显请求的方法（与 Starlette 一致）；否则返回配置的列表。
+        headers["Access-Control-Allow-Methods"] = ", ".join(sorted(methods)) if self._allow_all_methods else ", ".join(self.allow_methods)
+        wanted = {h.strip().lower() for h in (request_headers or "").split(",") if h.strip()}
+        if not self._allow_all_headers and not wanted <= set(self.allow_headers):
+            headers.pop("Access-Control-Allow-Methods")
+            return headers
+        headers["Access-Control-Allow-Headers"] = ", ".join(sorted(wanted)) if wanted else ", ".join(self.allow_headers)
+        if self.max_age is not None:
+            headers["Access-Control-Max-Age"] = str(self.max_age)
+        return headers
+
+    async def access(self, ctx):
+        """预检请求短路：``OPTIONS`` + ``Access-Control-Request-Method`` -> 204；其他请求记下 Origin。"""
+        headers: dict[str, str] = dict(ctx["headers"])
+        origin = headers.get("origin")
+        if ctx["method"].upper() == "OPTIONS" and "access-control-request-method" in headers:
+            if not self.origin_allowed(origin):
+                return None
+            allow_origin = self.allow_origin_value(origin)
+            response_headers = {"Access-Control-Allow-Origin": allow_origin}
+            if self.allow_credentials:
+                response_headers["Access-Control-Allow-Credentials"] = "true"
+            if allow_origin != "*":
+                response_headers["Vary"] = "Origin"
+            response_headers.update(self.preflight_headers(headers["access-control-request-method"], headers.get("access-control-request-headers")))
+            return Response(status_code=204, headers=response_headers, body="")
+        # 实际请求：header_filter 阶段的 ctx 里没有请求头，把允许的 Origin 放到共享状态里。
+        if origin and self.origin_allowed(origin):
+            ctx["state"]["__cors_origin__"] = origin
+        return None
+
+    async def header_filter(self, ctx):
+        """实际请求：加 ``Access-Control-Allow-Origin`` 等响应头。"""
+        origin = ctx["state"].pop("__cors_origin__", None)
+        if origin is None:
+            return None
+        response_headers = ctx["response_headers"]
+        allow_origin = self.allow_origin_value(origin)
+        response_headers["Access-Control-Allow-Origin"] = allow_origin
+        if self.allow_credentials:
+            response_headers["Access-Control-Allow-Credentials"] = "true"
+        if allow_origin != "*":
+            # 回显 Origin 时响应因 Origin 而异，缓存需要 Vary: Origin；已有该值时不再重复。
+            existing = response_headers.get("Vary")
+            if not existing or "origin" not in [v.strip().lower() for v in existing.split(",")]:
+                response_headers["Vary"] = f"{existing}, Origin" if existing else "Origin"
+        if self.expose_headers:
+            response_headers["Access-Control-Expose-Headers"] = ", ".join(self.expose_headers)
+        return None
+
+
+
 
 # RFC 9110 §5.1：HTTP 方法名是一个 token，由 tchar 组成，区分大小写。
 # 标准方法名全大写；这里只要求它是合法 token，不限定在已知方法之内，
@@ -259,6 +386,9 @@ class Upstream(BaseModel):
     """流量的最终去向。``remote`` 转发到远端集群，``local`` 调用进程内的 async 函数，
     ``static`` 提供磁盘上的静态文件。"""
 
+    # DependsMarker 与异常处理器是任意 Python 对象：按 isinstance 校验，不做 schema 生成。
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     kind: Literal["remote", "local", "static"]
 
     # remote 专用
@@ -268,6 +398,12 @@ class Upstream(BaseModel):
 
     # local 专用
     handler: Callable | None = None  # 一个 async 函数
+    # 路由级依赖（``@app.get(path, dependencies=[...])``）：在 handler 的参数之前执行，返回值丢弃。
+    # 由 ``Route`` 在解析时合并进来，这里保存全部依赖；不参与序列化。
+    dependencies: list[DependsMarker] = Field(default_factory=list, exclude=True)
+    # 路由级异常处理器（``@app.exception_handler``）：``{异常类或状态码: handler}``。
+    # 与 dependencies 一样由 ``Route`` 合并进来，不参与序列化。
+    exception_handlers: dict[Any, Callable] | None = Field(default=None, exclude=True)
 
     # static 专用：目录的绝对路径
     directory: str | None = None
@@ -288,7 +424,7 @@ class Upstream(BaseModel):
         )
 
     @classmethod
-    def local(cls, handler: Callable) -> Upstream:
+    def local(cls, handler: Callable, dependencies: Sequence[DependsMarker] = ()) -> Upstream:
         """构造一个本地 Upstream，``handler`` 是一个 async 函数。
 
         ``handler`` 会经 :func:`pyrox.signature.compile_handler` 处理（在验证器中，因此
@@ -296,8 +432,10 @@ class Upstream(BaseModel):
         一个第一个参数名为 ``req`` 的包装函数，引擎据此传入 Request 对象，包装函数再按
         加载期生成的计划提取参数；不需要绑定的 handler（第一个参数已经是 ``req`` 且只有
         这一个参数）原样保存。
+
+        ``dependencies`` 是路由级依赖：在 handler 的参数之前执行，返回值丢弃，抛出异常则短路。
         """
-        return cls(kind="local", handler=handler)
+        return cls(kind="local", handler=handler, dependencies=list(dependencies))
 
     @classmethod
     def static(cls, directory: str | Path) -> Upstream:
@@ -323,7 +461,11 @@ class Upstream(BaseModel):
             # 把按签名声明参数的 handler 包装成第一个参数为 req 的函数。对已经是包装函数
             # （或本来就不需要绑定）的 handler，compile_handler 原样返回，因此重复验证
             # 不会重复包装。签名无法编译时抛 SignatureError，由 pydantic 包成 ValidationError。
-            self.handler = compile_handler(self.handler)
+            # 带路由级依赖时从原函数重新编译，依赖在参数步骤之前执行。
+            self.handler = compile_handler(self.handler, self.dependencies)
+            # 异常处理器包在最外层：handler 或依赖抛出已注册的异常时由处理器生成响应。
+            if self.exception_handlers:
+                self.handler = apply_exception_handlers(self.handler, self.exception_handlers)
         if self.pass_host == "rewrite" and not self.upstream_host:
             raise ValueError("upstream_host is required when pass_host is 'rewrite'")
         return self
@@ -358,6 +500,9 @@ class Route(BaseModel):
     生成一个匿名的 Service，保证 ``service`` 字段总能读到。
     """
 
+    # DependsMarker 与异常处理器是任意 Python 对象：按 isinstance 校验，不做 schema 生成。
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     paths: list[str] = []
     path: str | None = None
     methods: list[str] = []  # 形如 ["GET", "POST"]，为空表示全部允许
@@ -374,6 +519,12 @@ class Route(BaseModel):
     response_model: Any = None
     # 加载期由 response_model 编译出的校验函数；Rust 侧读取。不参与序列化。
     _response_validator: Callable[[Any], Any] | None = PrivateAttr(default=None)
+    # 路由级依赖（``@app.get(path, dependencies=[...])``、``app.include(router, dependencies=[...])``）：
+    # 解析时合并进 upstream，由引擎在 handler 之前执行。与 FastAPI 同名。
+    dependencies: list[DependsMarker] = Field(default_factory=list, exclude=True)
+    # 路由级异常处理器（``@app.exception_handler`` 注册后由 App 快照到每条路由）：
+    # ``{异常类或状态码: handler}``，解析时合并进 upstream。
+    exception_handlers: dict[Any, Callable] | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _compile_response(self) -> "Route":
@@ -426,6 +577,10 @@ class Route(BaseModel):
             targets = [WeightedTarget(upstream=self.upstream)] if self.upstream is not None else []
             self.service = Service.model_construct(targets=targets)
 
+        # 路由级依赖与异常处理器合并进本地 upstream：handler 用全部依赖重新编译，
+        # 处理器包在最外层。只在首次解析时做一次（上面的 _resolved 判断保证幂等）。
+        self._merge_into_upstream()
+
         if self.path is not None:
             # 合并 paths 与 path；合并后 path 不再单独保留，避免 Rust 侧重复读取。
             self.paths = [*self.paths, self.path]
@@ -438,6 +593,63 @@ class Route(BaseModel):
         """"service" 是否就是由 "self.upstream" 派生出来的匿名 Service。"""
         targets = service.targets
         return len(targets) == 1 and targets[0].upstream == self.upstream
+
+    def _merge_into_upstream(self) -> None:
+        """把 ``self.dependencies`` 与 ``self.exception_handlers`` 合并进本地 upstream。
+
+        ``Upstream.local`` 的验证器已经用 upstream 自己的依赖编译过 handler；这里把路由上的
+        依赖追加进去，再从 ``handler.__pyrox_original__`` 重新设置 handler，让 Upstream 的
+        验证器用全部依赖重新编译（compile_handler 对已编译的函数是幂等的）。
+        重新验证得到的是新的 Upstream 实例，不改动传入的那个；匿名 Service 的 targets 一并替换。
+        """
+        upstream = self.upstream
+        if upstream is None or upstream.kind != "local":
+            return
+        # 只追加本路由新增的部分：upstream 上已有的依赖来自上一次合并（或 Upstream.local 自己的）。
+        new_deps = self.dependencies[len(upstream.dependencies):]
+        handlers = dict(upstream.exception_handlers or {})
+        if self.exception_handlers:
+            handlers.update(self.exception_handlers)
+        if not new_deps and (handlers or None) == upstream.exception_handlers:
+            return  # 没有新增：Upstream 验证器已经编译过
+        merged = [*upstream.dependencies, *new_deps]
+        original = getattr(upstream.handler, "__pyrox_original__", upstream.handler)
+        rebuilt = Upstream(
+            kind="local",
+            handler=original,
+            dependencies=merged,
+            exception_handlers=handlers or None,
+        )
+        self._attach_upstream(rebuilt)
+
+    def _attach_upstream(self, upstream: Upstream) -> None:
+        """替换本路由的 upstream，并同步到匿名 Service（它的 targets 持有同一个 upstream）。"""
+        anonymous = self.service is not None and self._is_anonymous_service(self.service)
+        self.upstream = upstream
+        if anonymous:
+            self.service = Service.model_construct(targets=[WeightedTarget(upstream=upstream)])
+
+    def add_dependencies(self, dependencies: Sequence[DependsMarker]) -> None:
+        """追加路由级依赖并重新编译 handler（``app.include(router, dependencies=[...])`` 用）。"""
+        if dependencies:
+            self.dependencies = [*self.dependencies, *dependencies]
+            self.rebind()
+
+    def add_exception_handlers(self, handlers: Mapping[Any, Callable]) -> None:
+        """合并异常处理器并重新编译 handler（``app.exception_handler`` 注册到已有路由时用）。"""
+        merged = {**(self.exception_handlers or {}), **handlers}
+        if merged != (self.exception_handlers or {}):
+            self.exception_handlers = merged
+            self.rebind()
+
+    def rebind(self) -> None:
+        """路由级依赖或异常处理器变化后，重新把它们合并进本地 upstream。
+
+        只对已解析过（``_resolved``）的本地路由有效；未解析的路由在验证器里自动合并。
+        合并得到的是新的 Upstream 实例，不会改动其他路由可能还在共享的那个。
+        """
+        if self._resolved:
+            self._merge_into_upstream()
 
 
 ROUTE_ATTR = "__pyrox_route__"
@@ -464,40 +676,40 @@ def _fill_path(path: str, params: Mapping[str, Any]) -> str:
     return _PATH_PARAM_RE.sub(replace, path)
 
 
-def _route(path: str, methods: list[str], filters: list[Filter], priority: int, name: str | None, status_code: int = 200, response_model: Any = None) -> Callable[[F], F]:
+def _route(path: str, methods: list[str], filters: list[Filter], priority: int, name: str | None, status_code: int = 200, response_model: Any = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
     def decorate(fn: F) -> F:
         if hasattr(fn, ROUTE_ATTR):
             raise TypeError(f"{fn.__name__} 已经绑定了路由，一个 handler 只能绑定一条路由")
-        setattr(fn, ROUTE_ATTR, dict(path=path, methods=methods, filters=filters, priority=priority, name=name, status_code=status_code, response_model=response_model))
+        setattr(fn, ROUTE_ATTR, dict(path=path, methods=methods, filters=filters, priority=priority, name=name, status_code=status_code, response_model=response_model, dependencies=list(dependencies)))
         return fn
 
     return decorate
 
 
-def get(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
+def get(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
     """GET（含 HEAD）路由。"""
-    return _route(path, ["GET"], filters or [], priority, name, status_code, response_model)
+    return _route(path, ["GET"], filters or [], priority, name, status_code, response_model, dependencies)
 
 
-def post(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
-    return _route(path, ["POST"], filters or [], priority, name, status_code, response_model)
+def post(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
+    return _route(path, ["POST"], filters or [], priority, name, status_code, response_model, dependencies)
 
 
-def put(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
-    return _route(path, ["PUT"], filters or [], priority, name, status_code, response_model)
+def put(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
+    return _route(path, ["PUT"], filters or [], priority, name, status_code, response_model, dependencies)
 
 
-def patch(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
-    return _route(path, ["PATCH"], filters or [], priority, name, status_code, response_model)
+def patch(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
+    return _route(path, ["PATCH"], filters or [], priority, name, status_code, response_model, dependencies)
 
 
-def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
-    return _route(path, ["DELETE"], filters or [], priority, name, status_code, response_model)
+def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
+    return _route(path, ["DELETE"], filters or [], priority, name, status_code, response_model, dependencies)
 
 
-def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None) -> Callable[[F], F]:
+def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> Callable[[F], F]:
     """任意方法的组合。"""
-    return _route(path, methods, filters or [], priority, name, status_code, response_model)
+    return _route(path, methods, filters or [], priority, name, status_code, response_model, dependencies)
 
 
 
@@ -919,6 +1131,7 @@ def collect_routes(*modules_or_objs: object) -> list[Route]:
                     name=meta.get("name"),
                     status_code=meta.get("status_code", 200),
                     response_model=meta.get("response_model"),
+                    dependencies=meta.get("dependencies", ()),
                     upstream=Upstream.local(handler=obj),
                 )
             )
@@ -945,21 +1158,74 @@ class App:
     def __init__(self, *, filters: list[Filter] | None = None) -> None:
         self.filters: list[Filter] = filters or []
         self._routes: list[Route] = []
+        # 已注册的异常处理器：``{异常类或状态码: handler}``。注册时快照到每条已有的路由上，
+        # 之后新增的路由在 _add 时带上当时的全部处理器。
+        self._exception_handlers: dict[Any, Callable] = {}
 
     @property
     def routes(self) -> list[Route]:
         return list(self._routes)
 
-    def include(self, other: "App | Router", *, prefix: str = "") -> None:
-        """把另一个 App 或 Router 的路由合并进来，对应 ``include_router``。"""
+    def exception_handler(self, exc_type_or_status: type[BaseException] | int) -> Callable[[Callable], Callable]:
+        """注册异常处理器，对应 FastAPI 的 ``@app.exception_handler``。
+
+        .. code-block:: python
+
+            @app.exception_handler(ItemNotFound)
+            async def not_found(exc: ItemNotFound) -> JSONResponse:
+                return JSONResponse({"error": "not_found"}, status_code=404)
+
+            @app.exception_handler(418)
+            async def teapot(exc): ...
+
+        处理器在 handler 或依赖抛出匹配的异常时生成响应：类键按 ``type(exc).__mro__`` 找最近的
+        匹配类（更具体的子类优先），``int`` 键匹配 ``HTTPException.status_code``。签名可以是
+        ``handler(exc)`` 或 ``handler(exc, request)``，同步或 async；返回值走正常的响应转换
+        （字典序列化为 JSON，``Response`` 对象按其内容构造）。没有匹配的处理器的异常原样抛出，
+        由引擎按 500 处理。处理器本身抛出的异常向上传递。
+
+        路由只能捕获**注册时**已存在的处理器：本方法把处理器快照到每条已有的路由上。
+        """
+        def deco(handler: Callable) -> Callable:
+            self._exception_handlers[exc_type_or_status] = handler
+            for r in self._routes:
+                r.add_exception_handlers({exc_type_or_status: handler})
+            return handler
+
+        return deco
+
+    def include(self, other: "App | Router", *, prefix: str = "", dependencies: Sequence[DependsMarker] = ()) -> None:
+        """把另一个 App 或 Router 的路由合并进来，对应 ``include_router``。
+
+        ``dependencies`` 追加到每条路由的路由级依赖上，与 ``prefix`` 叠加；在 handler 之前执行，
+        抛出异常则短路。合并进来的路由也会带上本应用已注册的异常处理器。
+        """
         for r in other.routes:
             if prefix:
                 r = r.model_copy(update={"paths": [prefix + p for p in r.paths]})
+            if dependencies:
+                r = r.model_copy(update={"dependencies": [*r.dependencies, *dependencies]})
+            if self._exception_handlers:
+                r = r.model_copy(update={"exception_handlers": {**(r.exception_handlers or {}), **self._exception_handlers}})
+            if dependencies or self._exception_handlers:
+                # model_copy 不跑验证器：路由已解析过，这里重新合并进 upstream 并重新编译 handler。
+                r.rebind()
             self._routes.append(r)
 
-    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int, status_code: int = 200, response_model: Any = None, name: str | None = None) -> None:
+    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()) -> None:
         self._routes.append(
-            Route(path=path, methods=methods, filters=[*self.filters, *(filters or [])], priority=priority, status_code=status_code, response_model=response_model, name=name, upstream=Upstream.local(handler=fn))
+            Route(
+                path=path,
+                methods=methods,
+                filters=[*self.filters, *(filters or [])],
+                priority=priority,
+                status_code=status_code,
+                response_model=response_model,
+                name=name,
+                dependencies=dependencies,
+                exception_handlers=dict(self._exception_handlers) if self._exception_handlers else None,
+                upstream=Upstream.local(handler=fn),
+            )
         )
 
     def url_for(self, name: str, **path_params: Any) -> str:
@@ -975,41 +1241,41 @@ class App:
             raise KeyError(f"no route named {name!r}")
         return _fill_path(route.paths[0], path_params)
 
-    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
+    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         """注册 GET（含 HEAD）路由。"""
         def deco(fn):
-            self._add(fn, path, ["GET"], filters, priority, status_code, response_model, name)
+            self._add(fn, path, ["GET"], filters, priority, status_code, response_model, name, dependencies)
             return fn
         return deco
 
-    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
+    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         def deco(fn):
-            self._add(fn, path, ["POST"], filters, priority, status_code, response_model, name)
+            self._add(fn, path, ["POST"], filters, priority, status_code, response_model, name, dependencies)
             return fn
         return deco
 
-    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
+    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         def deco(fn):
-            self._add(fn, path, ["PUT"], filters, priority, status_code, response_model, name)
+            self._add(fn, path, ["PUT"], filters, priority, status_code, response_model, name, dependencies)
             return fn
         return deco
 
-    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
+    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         def deco(fn):
-            self._add(fn, path, ["PATCH"], filters, priority, status_code, response_model, name)
+            self._add(fn, path, ["PATCH"], filters, priority, status_code, response_model, name, dependencies)
             return fn
         return deco
 
-    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
+    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         def deco(fn):
-            self._add(fn, path, ["DELETE"], filters, priority, status_code, response_model, name)
+            self._add(fn, path, ["DELETE"], filters, priority, status_code, response_model, name, dependencies)
             return fn
         return deco
 
-    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None):
+    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200, response_model: Any = None, name: str | None = None, dependencies: Sequence[DependsMarker] = ()):
         """注册任意方法组合的路由。"""
         def deco(fn):
-            self._add(fn, path, methods, filters, priority, status_code, response_model, name)
+            self._add(fn, path, methods, filters, priority, status_code, response_model, name, dependencies)
             return fn
         return deco
 

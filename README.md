@@ -61,7 +61,7 @@ myapp/
 | 应用与路由 | `App`、`Router`、`Route`、`Service`、`Upstream`、`Node`、`WeightedTarget`、`GatewayConfig` |
 | 请求与响应 | `Request`、`Response`、`JSONResponse`、`HTMLResponse`、`PlainTextResponse`、`StreamingResponse`、`RedirectResponse`、`HTTPException` |
 | 参数与依赖 | `Query`、`Path`、`Header`、`Cookie`、`Body`、`Form`、`File`、`UploadFile`、`Depends` |
-| 过滤器与追踪 | `Filter`、`state`、`span`、`current_trace_id` |
+| 过滤器与追踪 | `Filter`、`CORSMiddleware`、`state`、`span`、`current_trace_id` |
 
 顶层 `pyrox` 不导出任何符号。
 
@@ -85,14 +85,14 @@ async def create_user(body: CreateUser) -> dict:
 
 需要读请求头、请求体或客户端地址时，用 `Request` 对象。`req.url` 是完整 URL（`http://host/path?query`），`req.base_url` 是 `http://host/`；`req.query` 对同名参数只保留一个，需要全部值时用 `req.query_list`（`dict[str, list[str]]`）。
 
-查询参数可以声明为列表：`?tags=a&tags=b` 绑定为 `["a", "b"]`，元素类型由注解转换，`Query(min_length=...)` 等约束作用于元素个数：
+查询参数可以声明为列表：`?tags=a&tags=b` 绑定为 `["a", "b"]`，元素类型由注解转换，`Query(min_length=...)` 等约束作用于元素个数。`Query()` 标记可以省略，`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 行为相同（`tuple` / `set` / `frozenset` 也支持）:
 
 ```python
 from typing import Annotated
 from pyrox.http import Query, get
 
 @get("/api/items")
-async def items(tags: Annotated[list[str], Query()] = [], ids: Annotated[list[int], Query()] = []):
+async def items(tags: list[str] = [], ids: Annotated[list[int], Query()] = []):
     return {"tags": tags, "ids": ids}
 ```
 
@@ -121,6 +121,41 @@ async def user(id: int): ...
 
 app.url_for("user", id=42)   # "/users/42"
 ```
+
+路由和 `include` 都可以带上**路由级依赖**（对应 FastAPI 的 `dependencies=[...]`）：它们在 handler 的参数之前执行，返回值丢弃，抛出异常则短路，handler 不会执行。`app.include(router, prefix=..., dependencies=[...])` 把依赖追加到合并进来的每条路由上：
+
+```python
+async def verify_token(token: Annotated[str | None, Header(alias="X-Token")] = None):
+    if token != "secret":
+        raise HTTPException(403, {"error": "forbidden"})
+
+@app.get("/admin", dependencies=[Depends(verify_token)])
+async def admin(): ...
+
+app.include(admin_router, prefix="/admin", dependencies=[Depends(verify_token)])
+```
+
+## 异常处理器
+
+`@app.exception_handler(...)` 把异常映射为响应（对应 FastAPI 的同名 API）。键可以是异常类，也可以是 `int` 状态码（匹配 `HTTPException.status_code`）:
+
+```python
+from pyrox.http import App, JSONResponse
+
+class ItemNotFound(Exception): ...
+
+app = App()
+
+@app.exception_handler(ItemNotFound)
+async def item_not_found(exc: ItemNotFound) -> JSONResponse:
+    return JSONResponse({"error": "not_found", "detail": str(exc)}, status_code=404)
+
+@app.exception_handler(418)
+async def teapot(exc):
+    return JSONResponse({"error": "teapot", "detail": exc.detail}, status_code=418)
+```
+
+处理器在 handler **或依赖**抛出匹配的异常时生成响应。类键按 `type(exc).__mro__` 找最近的匹配类，更具体的子类优先；签名可以是 `handler(exc)` 或 `handler(exc, request)`，同步或 async，返回值走正常的响应转换（字典序列化为 JSON，`Response` 对象按其内容构造）。没有匹配的处理器的异常原样抛出，由引擎按 500 处理（`ParameterError` 仍走 400 / 422）；处理器本身抛出的异常向上传递。路由只能捕获**注册时**已存在的处理器：注册会把处理器快照到每条已有的路由上。
 
 ## 依赖注入
 
@@ -175,11 +210,33 @@ async def me(user = state("user")) -> dict:
     return user
 ```
 
-六个阶段：`rewrite`、`access`、`balancer`、`header_filter`、`body_filter`、`log`。`rewrite` 与 `access` 返回 `Response` 时请求立即结束；其余阶段用于修改响应或记录。
+六个阶段：`rewrite`、`access`、`balancer`、`header_filter`、`body_filter`、`log`。`rewrite` 与 `access` 返回 `Response` 时请求立即结束；其余阶段用于修改响应或记录。`header_filter` 在 `ctx["response_headers"]` 上增删响应头（`ctx["response_status"]` 是状态码），返回 `None` 或返回 `ctx` 都可以；多个过滤器依次执行，后一个看到的是前一个修改后的响应头。
 
 `ctx["state"]` 在整个请求生命周期内共享：过滤器写入，handler 用 `state("key")` 读取，是同一个对象。可以放任何 Python 对象，不需要序列化。
 
 过滤器可以挂在 `Route`、`Service` 或 `GatewayConfig(filters=[...])`（全局）上。
+
+### CORS
+
+`CORSMiddleware` 与 FastAPI 的同名同参，在 pyrox 里是一个过滤器（`App(filters=[...])` 里的裸对象自动包装为 `Filter`）:
+
+```python
+from pyrox.http import App, CORSMiddleware
+
+app = App(filters=[CORSMiddleware(
+    allow_origins=["https://app.example.com"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["X-Token"],
+    max_age=600,
+    expose_headers=["X-Total"],
+)])
+```
+
+- **预检**：`OPTIONS` 且带 `Access-Control-Request-Method` 头的请求在 `access` 阶段直接返回 204 与全部 CORS 头，不进入 handler。`allow_origins` 支持 `*`、精确的 origin 与 `https://*.example.com` 形式的通配符；`allow_methods=["*"]` 与空的 `allow_headers` 表示全部允许（预检时回显请求的方法与头），请求的方法或头不在列表内时不返回对应的 `Allow-*` 头，浏览器据此拒绝。
+- **实际请求**：`header_filter` 阶段加 `Access-Control-Allow-Origin`（`allow_origins` 不是 `["*"]`、或带凭据时回显请求的 `Origin` 并加 `Vary: Origin`）、`Access-Control-Allow-Credentials`（`allow_credentials=True`）与 `Access-Control-Expose-Headers`。
+
+过滤链上有 `access` 阶段的过滤器时，引擎会为路由补注册 `OPTIONS` 方法，预检请求才能到达过滤器（否则 Axum 在过滤器之前就返回 405）。
 
 ## 用 Rust 写 SDK
 

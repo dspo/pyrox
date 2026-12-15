@@ -179,7 +179,9 @@ pyrox 对 Axum 而言是一个 handler。Axum 负责 HTTP 解析与 Tower Servic
 | `body_filter` | 收到响应体时（分块） | 改写响应体 | 否 |
 | `log` | 请求结束 | 审计、统计 | 否 |
 
-`rewrite` 与 `access` 阶段的过滤器返回 `Response` 时，请求立即以该响应结束，后续阶段不再执行；其余阶段返回值被忽略。需要提前结束时不要抛异常，直接返回响应。
+`rewrite` 与 `access` 阶段的过滤器返回 `Response` 时，请求立即以该响应结束，后续阶段不再执行；其余阶段返回值被忽略。需要提前结束时不要抛异常，直接返回响应。`header_filter` 在 `ctx["response_headers"]` 上增删响应头（`ctx["response_status"]` 是状态码），返回 `None` 或返回 `ctx` 都可以。过滤链上有 `access` 阶段的过滤器时，路由会补注册 `OPTIONS` 方法，让 CORS 预检（`OPTIONS` + `Access-Control-Request-Method`）能到达过滤器，而不是在路由匹配时就被 Axum 以 405 拒绝。
+
+内置过滤器 `pyrox.http.CORSMiddleware` 与 FastAPI 的同名同参（`allow_origins`、`allow_methods`、`allow_headers`、`allow_credentials`、`max_age`、`expose_headers`），实现为 Python 过滤器：预检请求在 `access` 阶段短路为 204 加全部 CORS 头；实际请求在 `header_filter` 阶段加 `Access-Control-Allow-Origin`（非 `*` 或带凭据时回显 `Origin` 并加 `Vary: Origin`）、`Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。`allow_origins` 支持 `*`、精确 origin 与 `https://*.example.com` 形式的通配符；`allow_methods=["*"]` 与空的 `allow_headers` 表示全部允许。
 
 #### 作用域
 
@@ -222,7 +224,7 @@ handler 的参数获取有三种方式，按接口形态选择：签名绑定（
 
 装饰器的 `status_code` 是 handler 返回字典时的默认状态码，与 FastAPI 一致；返回 `Response` 对象时以对象为准。`response_model` 声明响应的类型：加载期用 `TypeAdapter` 编译成校验函数，handler 返回字典时先校验（过滤多余字段、补默认值、转换类型）再序列化；不符合声明时返回 500，因为这是服务端的 bug 而不是客户端的错误。返回 `Response` 对象时不介入。`Form()` 从 urlencoded 或 multipart 的文本字段取值，`File()` 从 multipart 的文件部分取值（`UploadFile`，由 Rust 实现，内存中持有内容），同一 handler 内共享一次解析；handler 声明 `res: Response` 参数时注入空对象，设置的头与状态码在返回字典时合并到响应。依赖或过滤器需要主动结束时抛 `HTTPException(401, {"error": "未登录"})`（旧名 `HTTPError` 保留为别名），框架转为对应状态码，响应体为 `{"error": ..., "detail": ...}`：`error` 是稳定的错误码，`detail` 是人类可读的信息。这与 FastAPI 的 `{"detail": ...}` 不同，保留 `error` 是为了让调用方按错误码分支。
 
-查询参数可以是多值的：注解为 `list[T]`（或 `tuple` / `set`，可带 `| None`）且来源是 `Query()` 时，从 `req.query_list` 取出全部同名值（`?tags=a&tags=b` -> `["a", "b"]`），整表交给标记上的 Pydantic 校验器转换元素类型，`min_length` 之类的约束作用于元素个数。`req.query`（以及 `ctx["query"]`）对同名参数仍只保留一个值；`req.query_list` 与 `ctx["query_list"]` 保留重复的键。注解为 `list[T]` 但**没有**写 `Query()` 标记的参数目前仍在加载期报 `unsupported annotation`，因为它需要在 `_compile_parameter` 的基础类型分支里识别序列类型，见 7.4 的待办。
+查询参数可以是多值的：注解为 `list[T]`（或 `tuple` / `set`，可带 `| None`）时，从 `req.query_list` 取出全部同名值（`?tags=a&tags=b` -> `["a", "b"]`），整表交给 Pydantic 校验器转换元素类型，`min_length` 之类的约束作用于元素个数；`Query()` 标记可以省略，`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 行为相同（写了 `Path()` 等其他标记时来源由标记决定）。`req.query`（以及 `ctx["query"]`）对同名参数仍只保留一个值；`req.query_list` 与 `ctx["query_list"]` 保留重复的键。
 
 `Request` 还提供 `req.url`（`http://host/path?query`）与 `req.base_url`（`http://host/`）：host 取 `Host` 头，缺失时（HTTP/2）取 URI 的 authority，再缺失时为 `localhost`；引擎只处理明文连接，请求里没有 scheme 时按 `http`。路由可以用 `name` 命名，`app.url_for(name, **path_params)` 按名字反查路径（`{id}` 替换为 `str(params["id"])`，通配 `{*rest}` 替换为各段的 `/` 连接），对应 FastAPI 的 `url_path_for`；没有这个名字的路由或缺少路径参数时抛 `KeyError`。
 
@@ -675,9 +677,13 @@ async def update_quota(
 以下各项接口形态已经与 FastAPI 对齐或已确认需要，但实现尚未完成：
 
 - **真正的流式响应**：`StreamingResponse` 目前是"读完再发"的简化版（见 4.1 节）。真正的实现需要 Rust 侧支持分块响应体：handler 返回带 `__pyrox_stream__` 的对象时，不等待它读完，而是把迭代器包装成 `Stream<Item = Bytes>` 交给 `Body::from_stream`，在 Tokio 的任务上下文里逐块 `anext()`。需要处理客户端断开（丢弃迭代器、执行 `finally`）、背压与 `Content-Length` 缺失时的 `Transfer-Encoding: chunked`。过滤器 `body_filter` 阶段的逐块回调（上一条"流式响应钩子"）依赖同一机制。
-- **`app.include(router, prefix=..., dependencies=[...])`**：把依赖追加到每条路由上，引擎在调用 handler 之前先执行这些依赖（丢弃返回值，抛出异常则短路）。它需要改 `compile_handler` 的包装部分，让它读取 `Route` 上的依赖列表并在 steps 之前插入；依赖注入系统（嵌套依赖、`yield` 依赖）稳定之后再做。
-- **异常处理器**：`@app.exception_handler(Exc)` 注册的函数在 handler 或依赖抛出 `Exc` 时生成响应（例如把业务异常映射为 4xx）。它需要 Rust 侧在 `call_local_inner` 捕获异常后按类型查找处理器并调用，与参数错误的短路逻辑（`error_response`）共用一条路径；同样等依赖注入的短路逻辑稳定之后再做。
-- **无标记的 `list[T]` 查询参数**：`tags: list[str] = []`（不写 `Query()`）在 FastAPI 中可用，这里目前报 `unsupported annotation`。实现只需在 `_compile_parameter` 的基础类型分支里把序列类型当作查询参数处理（复用 `_sequence_origin`），与依赖注入系统的改动在同一函数内，待其合入后补充。
+
+#### 已完成的对齐项
+
+- **路由级依赖**：`@app.get(path, dependencies=[...])`、`Route(dependencies=[...])`、`Upstream.local(handler, dependencies=[...])` 与 `app.include(router, prefix=..., dependencies=[...])`。依赖在 handler 的参数之前执行，返回值丢弃，抛出异常则短路；`Route` 解析时把依赖合并进本地 upstream，从原函数重新编译 handler（`compile_handler(fn, dependencies=...)`），重复验证不会重复追加。
+- **异常处理器**：`@app.exception_handler(Exc)` 或 `@app.exception_handler(status_code)` 注册的处理器在 handler 或依赖抛出匹配的异常时生成响应。实现位于 Python 包装层：`pyrox._signature.apply_exception_handlers(wrapper, handlers)` 在已编译的 handler 之外再包一层，按 `type(exc).__mro__` 找最近的匹配类（更具体的子类优先），`int` 键匹配 `HTTPException.status_code`；处理器签名可以是 `handler(exc)` 或 `handler(exc, request)`，返回值走正常的响应转换。没有匹配的处理器时原样抛出，仍由引擎按 500 / `error_response` 处理。`App` 把已注册的处理器快照到每条路由的 `exception_handlers` 上，`include` 时叠加。
+- **无标记的 `list[T]` 查询参数**：`tags: list[str] = []` 与 `Annotated[list[str], Query()] = []` 等价（见 4.1 节）。
+- **`CORSMiddleware`**：见 4.1 节的过滤器说明。
 
 ## 8. 可观测性
 
