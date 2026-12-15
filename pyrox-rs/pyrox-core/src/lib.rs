@@ -4,6 +4,7 @@
 //! 内层是 [`service::PyroxService`]（Tower Service），通过 `fallback_service` 挂载，
 //! 按 [`topology`] 中的 Route → Service → Upstream 分发请求。
 
+pub mod client;
 pub mod config;
 pub mod engine;
 pub mod python_entry;
@@ -47,6 +48,9 @@ fn pyrox_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         python_entry::serve_str(event_loop, project_dir, config_dir, module, listen)
     }
     m.add_function(wrap_pyfunction!(serve, m)?)?;
+    // 进程内测试客户端：一次加载拓扑、多次 dispatch；`dispatch` 是一次性入口。
+    m.add_function(wrap_pyfunction!(crate::client::dispatch, m)?)?;
+    m.add_class::<crate::client::EngineClient>()?;
     // multipart 上传的文件对象；Python 侧 `from pyrox_core import UploadFile` 用于类型注解。
     m.add_class::<crate::request::UploadFile>()?;
     Ok(())

@@ -130,7 +130,16 @@ impl PyroxService {
         };
 
         let resp = match &*target.upstream {
-            Upstream::Remote(cluster) => self.forward(req, cluster, &path, &query).await,
+            Upstream::Remote(cluster) => {
+                // 进程内测试客户端不模拟网络：命中远程上游时由客户端侧转换为 NotImplementedError。
+                let marker = req.extensions().get::<crate::client::TestClientMarker>().cloned();
+                if let Some(marker) = marker {
+                    marker.remote.store(true, std::sync::atomic::Ordering::SeqCst);
+                    plain(StatusCode::NOT_IMPLEMENTED, "remote upstream is not supported by the test client")
+                } else {
+                    self.forward(req, cluster, &path, &query).await
+                }
+            }
             Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params, Python::attach(|py| ctx_state.clone_ref(py)), &route).await,
             Upstream::Static(dir) => serve_static(dir, &path).await,
         };

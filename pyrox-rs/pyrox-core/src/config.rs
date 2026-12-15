@@ -36,7 +36,7 @@ impl ConfigSource {
     pub fn reload(&self, py: Python<'_>) -> PyResult<Topology> {
         let module = pyrox_rt::runtime::reload_modules(py, &self.app_dir, &self.config_dir, &self.module)?;
         let cfg = module.bind(py).getattr(CONFIG_VAR)?;
-        self.read_config(py, &cfg)
+        read_config(py, &cfg, &self.config_dir)
     }
 
     /// 首次导入：把目录加入 `sys.path` 后导入配置模块。
@@ -73,21 +73,27 @@ impl ConfigSource {
                 gateway.getattr("GatewayConfig")?.call((), Some(&kwargs))?
             }
         };
-        self.read_config(py, &cfg)
+        read_config(py, &cfg, &self.config_dir)
     }
+}
 
-    /// 从配置对象中读出路由列表并转换为拓扑。
-    fn read_config(&self, py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Topology> {
-        let routes = cfg.getattr("routes")?;
-        let mut out = Vec::new();
-        for route in routes.cast::<PyList>()? {
-            out.push(read_route(py, &route, &self.config_dir)?);
-        }
-        let global_filters = read_filters(py, &cfg.getattr("filters")?)?;
-        let compress = read_compression(py, cfg)?;
-        let cors = read_cors(py, cfg)?;
-        Ok(Topology::new(out).with_global_filters(global_filters).with_compression(compress).with_cors(cors))
+/// 从配置对象（``GatewayConfig``）中读出路由列表并转换为拓扑。
+///
+/// 静态目录的相对路径相对于 ``config_dir`` 解析；测试客户端直接传入内存中的配置对象时，
+/// 由调用方给出这个目录（默认是进程当前目录）。
+///
+/// 须在持有一个可用 `TaskLocals`（事件循环）的上下文中调用：读取 handler 时会把它们绑定到
+/// 该事件循环上。`ConfigSource::load` 与测试客户端的构造都满足这一点。
+pub fn read_config(py: Python<'_>, cfg: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Topology> {
+    let routes = cfg.getattr("routes")?;
+    let mut out = Vec::new();
+    for route in routes.cast::<PyList>()? {
+        out.push(read_route(py, &route, config_dir)?);
     }
+    let global_filters = read_filters(py, &cfg.getattr("filters")?)?;
+    let compress = read_compression(py, cfg)?;
+    let cors = read_cors(py, cfg)?;
+    Ok(Topology::new(out).with_global_filters(global_filters).with_compression(compress).with_cors(cors))
 }
 
 /// 读取 ``GatewayConfig.compress``：``CompressionLayer(minimum_size=500, compresslevel=9)`` 或 ``True``。
