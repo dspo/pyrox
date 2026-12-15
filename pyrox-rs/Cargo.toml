@@ -7,6 +7,6 @@ members = [
     "pyrox-sdk",
 ]
 
-# pyrox-cli/templates/ 是工程模板，不是 workspace 成员：其中的 Cargo.toml 含 {{}} 占位符，
-# 作为 git 依赖被构建时 cargo 会扫描到它并报错。
+# pyrox-cli/templates/ 是工程模板。模板中的 Cargo 清单以 .tpl 为扩展名：cargo 对 exclude 的目录
+# 仍会解析其中的 Cargo.toml，含 {{}} 占位符的清单会报错。
 exclude = ["pyrox-cli/templates"]

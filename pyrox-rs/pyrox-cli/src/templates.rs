@@ -94,7 +94,7 @@ pub fn test_app_py() -> &'static str {
 /// 宿主的 `Cargo.toml`。
 pub fn cargo_toml(name: &Names) -> String {
         fill(
-            include_str!("../templates/Cargo.toml"),
+            include_str!("../templates/Cargo.toml.tpl"),
             &[
                 ("name", &name.name),
                 ("ident", &name.ident),
@@ -133,7 +133,7 @@ pub fn lib_rs(name: &Names) -> String {
 /// SDK crate 的 `Cargo.toml`。
 pub fn sdk_cargo_toml(name: &Names) -> String {
         fill(
-            include_str!("../templates/sdk/Cargo.toml"),
+            include_str!("../templates/sdk/Cargo.toml.tpl"),
             &[
                 ("name", &name.name),
                 ("ident", &name.ident),
