@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import contextvars
+from collections.abc import Sequence  # noqa: E402
 import inspect
 import types
 import typing
@@ -459,7 +460,8 @@ def _is_response(annotation: Any) -> bool:
 
 
 def _is_body(annotation: Any) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel)
+    """Pydantic 模型作为请求体；``Response`` 也继承 BaseModel，但它是注入的响应对象，不算请求体。"""
+    return isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel) and not _is_response(annotation)
 
 
 def _unwrap_annotated(annotation: Any) -> tuple[Any, list[Any]]:
@@ -545,17 +547,28 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
     )
 
 
-def compile_handler(fn: types.FunctionType) -> types.FunctionType:
+def compile_handler(fn: types.FunctionType, dependencies: Sequence[DependsMarker] = ()) -> types.FunctionType:
     """分析 async handler 的签名，返回一个包装函数。
 
     包装函数的第一个参数固定命名为 ``req``，因此引擎会把 Request 对象交给它；它在运行期
     按加载期生成的计划提取参数，然后以关键字参数调用原函数。handler 返回后，结束所有
     ``yield`` 依赖（执行清理代码）。
 
+    ``dependencies`` 是路由级的依赖（``@app.get(path, dependencies=[...])`` 与
+    ``app.include(router, dependencies=[...])``）：在 handler 的参数之前执行，返回值被丢弃，
+    抛出异常则短路。它们与参数中的依赖共享同一份缓存。
+
     如果原函数的签名不需要任何绑定（第一个参数已经命名为 ``req``，且只有一个参数），
     直接返回原函数。
     """
-    wrapper = _compile_callable(fn, "handler")
+    if not dependencies:
+        # 没有路由级依赖：已编译的 handler 原样返回（幂等）。
+        if hasattr(fn, "__pyrox_original__"):
+            return fn
+        return _compile_callable(fn, "handler")
+    # 路由级依赖追加在 handler 上：从原函数重新编译，带上全部依赖。
+    original = getattr(fn, "__pyrox_original__", fn)
+    wrapper = _compile_callable(original, "handler", route_dependencies=dependencies)
     # 只有存在 yield 依赖时才需要清理；否则直接返回，保持"只有 req 时不包装"的优化与幂等性。
     if not _has_generator_dependency(getattr(wrapper, "__pyrox_steps__", ())):
         return wrapper
@@ -588,11 +601,12 @@ def _has_generator_dependency(steps: tuple) -> bool:
     return False
 
 
-def _compile_callable(fn: types.FunctionType, role: str) -> types.FunctionType:
+def _compile_callable(fn: types.FunctionType, role: str, *, route_dependencies: Sequence[DependsMarker] = ()) -> types.FunctionType:
     """编译一个可调用对象的签名：handler 与依赖共用。
 
     返回的包装函数 ``async (req) -> result``，按加载期生成的计划提取参数并以关键字参数调用
-    ``fn``。``role`` 只用于错误信息（"handler" / "dependency"）。
+    ``fn``。``role`` 只用于错误信息（"handler" / "dependency"）。``route_dependencies``
+    是路由级依赖，在参数步骤之前执行。
     """
     if not callable(fn):
         raise SignatureError(f"{role} is not callable: {fn!r}")
@@ -664,6 +678,9 @@ def _compile_callable(fn: types.FunctionType, role: str) -> types.FunctionType:
         steps.insert(0, ("__body__", _step_body_fields([])))
     if shared_sources & {"form", "file"}:
         steps.insert(0, ("__form__", _step_form_fields()))
+    # 路由级依赖最先执行（在共享读取之后，因为依赖也可能读请求体）；返回值丢弃，名字用内部前缀。
+    for i, dep in enumerate(reversed(list(route_dependencies))):
+        steps.insert(0, (f"__route_dep_{i}", _step_depends(dep)))
 
     original = fn
 
@@ -680,7 +697,7 @@ def _compile_callable(fn: types.FunctionType, role: str) -> types.FunctionType:
             kwargs = {}
             for step_name, extract in steps:
                 value = await extract(req, context)
-                if step_name not in ("__body__", "__form__"):
+                if step_name not in ("__body__", "__form__") and not step_name.startswith("__route_dep_"):
                     kwargs[step_name] = value
             result = original(**kwargs)
             if hasattr(result, "__await__"):  # 协程或 Future；同步 handler 直接返回

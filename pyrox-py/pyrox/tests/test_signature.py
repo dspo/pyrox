@@ -892,6 +892,7 @@ def test_annotated_dependency_is_recognized():
 from typing import Annotated as _Annotated  # noqa: E402
 
 from pyrox.http import Body as _Body  # noqa: E402
+from pyrox.http import Body as _Body2  # noqa: E402
 from pyrox.http import Cookie as _Cookie  # noqa: E402
 from pyrox.http import Header as _Header  # noqa: E402
 from pyrox.http import Path as _Path  # noqa: E402
@@ -1303,3 +1304,19 @@ def test_handler_can_read_url_and_base_url_from_request():
     # 没有 Host 头时与 Starlette 一致：退回 localhost。
     assert run(wrapped(FakeRequest(host=None)))["url"] == "http://localhost/tenants/42/quota"
     assert run(wrapped(FakeRequest(host=None)))["base_url"] == "http://localhost/"
+
+
+def test_response_injection_coexists_with_body():
+    """res: Response 与请求体（Body() 字段或 Pydantic 模型）共存：Response 不是请求体。"""
+    from pyrox._signature import compile_handler
+
+    async def with_field(res: _Response, name: _Annotated2[str, _Body2()]) -> dict:
+        res.headers["X-A"] = "1"
+        return {"name": name}
+
+    async def with_model(res: _Response, m: QuotaBody) -> dict:
+        return {"limit": m.limit}
+
+    r1 = run(compile_handler(with_field)(FakeRequest(body=FakeBody({"name": "a"}))))
+    assert r1.to_http()[1]["X-A"] == "1"
+    assert run(compile_handler(with_model)(FakeRequest(body=FakeBody({"limit": 5})))) == {"limit": 5}

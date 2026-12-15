@@ -46,5 +46,7 @@ fn pyrox_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         python_entry::serve_str(event_loop, project_dir, config_dir, module, listen)
     }
     m.add_function(wrap_pyfunction!(serve, m)?)?;
+    // multipart 上传的文件对象；Python 侧 `from pyrox_core import UploadFile` 用于类型注解。
+    m.add_class::<crate::request::UploadFile>()?;
     Ok(())
 }
