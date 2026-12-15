@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 
 from pyrox._depends import DependsMarker, Extractor  # noqa: F401
+from pyrox._params import Body, Cookie, Header, ParamMarker, Path, Query  # noqa: F401
 
 import pydantic
 
@@ -23,10 +24,10 @@ __all__ = [
     "error_response",
     "ParameterError",
     "ValidationError",
-    "InvalidParameter",
+    "InvalidParameter", "ConstraintViolation",
     "MissingParameter",
     "SignatureError",
-    "HTTPError",
+    "HTTPException", "HTTPError",
 ]
 
 # ---------------------------------------------------------------------------
@@ -41,7 +42,7 @@ class Headers:
     def __contains__(self, name: str) -> bool: ...
 
 
-class Body:
+class BodyProxy:
     """请求体，按需读取。重复调用返回相同结果。"""
 
     async def json(self) -> Any: ...
@@ -66,7 +67,8 @@ class Request:
         query: dict[str, str]            # 已解析的查询参数
         headers: Headers                 # get(name, default=None)，名称大小写不敏感；支持 "Name" in headers
         path_params: dict[str, str]      # 路由模式中的路径参数，例如 {"tenant_id": "42"}
-        body: Body                       # 按需读取：await body.json() / await body.form() / await body.bytes()
+        cookies: dict[str, str]           # 解析后的 Cookie
+        body: BodyProxy                 # 按需读取：await body.json() / await body.form() / await body.bytes()
 
 
 
@@ -75,7 +77,7 @@ class ParameterError(Exception):
     """参数提取失败的基类：请求本身有问题，应映射为 4xx，而不是 500。"""
 
 
-class HTTPError(ParameterError):
+class HTTPException(ParameterError):
     """依赖或过滤器主动以某个状态码结束请求，例如未登录时 401。
 
     ``detail`` 可以是字符串，也可以是要原样返回 JSON 的字典。
@@ -85,6 +87,10 @@ class HTTPError(ParameterError):
         self.status_code = status_code
         self.detail = detail if detail is not None else http_status_phrase(status_code)
         super().__init__(str(self.detail))
+
+
+# 旧名，保留兼容。
+HTTPError = HTTPException
 
 
 def http_status_phrase(code: int) -> str:
@@ -114,6 +120,19 @@ class InvalidParameter(ParameterError):
         self.target = target
         target_name = getattr(target, "__name__", repr(target))
         super().__init__(f"parameter {name!r} is not a valid {target_name}: {value!r}")
+
+
+class ConstraintViolation(InvalidParameter):
+    """参数值的类型正确，但不满足 ``Query(ge=1)`` 之类的约束。``detail`` 是 Pydantic 的错误描述。"""
+
+    def __init__(self, name: str, value: Any, message: str) -> None:
+        self.name = name
+        self.value = value
+        self.target = None
+        self.constraint = message
+        super().__init__(name, value, None)
+        # 覆盖基类的消息：说明违反了哪条约束，而不是"不是合法的 NoneType"。
+        self.args = (f"parameter {name!r} violates constraint {message!r}: {value!r}",)
 
 
 class MissingParameter(ParameterError):
@@ -163,10 +182,13 @@ def _convert(name: str, raw: str, target: Any) -> Any:
         return raw
     if target is bool:
         return _convert_bool(name, raw)
-    try:
-        return target(raw)
-    except (TypeError, ValueError):
-        raise InvalidParameter(name, raw, target) from None
+    if target in _PRIMITIVES:  # int / float
+        try:
+            return target(raw)
+        except (TypeError, ValueError):
+            raise InvalidParameter(name, raw, target) from None
+    # 其他类型（例如 str | None）交给标记上的 Pydantic 校验器转换；没有标记时无法推断。
+    return raw
 
 
 def _step_request() -> Extractor:
@@ -188,26 +210,74 @@ def _step_depends(marker: DependsMarker) -> Extractor:
     return extract
 
 
-def _step_param(name: str, target: Any, has_default: bool, default: Any) -> Extractor:
-    """路径参数与查询参数：先查 ``req.path_params``，再查 ``req.query``。"""
+def _step_param(name: str, target: Any, has_default: bool, default: Any, marker: ParamMarker | None = None) -> Extractor:
+    """按参数标记的来源取值：query / path / header / cookie / body。没有标记时合并 path 与 query。"""
+    source = marker.source if marker else "path_query"
+    key = marker.alias if marker and marker.alias else name
+
+    def lookup(req: Any, context: dict[str, Any]) -> Any:
+        if source == "query":
+            return req.query.get(key)
+        if source == "path":
+            return req.path_params.get(key)
+        if source == "header":
+            return req.headers.get(key)
+        if source == "cookie":
+            return req.cookies.get(key)
+        if source == "body":
+            return context["__body__"].get(key)
+        # 没有标记：先查路径参数，再查查询参数。
+        raw = req.path_params.get(name)
+        return raw if raw is not None else req.query.get(name)
+
+    def finish(raw: Any) -> Any:
+        if marker is not None:
+            # 约束在加载期已编译；原始值不是字符串时（例如 JSON 体里的数字）不做字符串转换。
+            value = _convert(name, raw, target) if isinstance(raw, str) else raw
+            return marker.validate(name, value)
+        return _convert(name, raw, target)
+
     if has_default:
         async def extract(req: Any, context: dict[str, Any]) -> Any:
-            raw = req.path_params.get(name)
-            if raw is None:
-                raw = req.query.get(name)
+            raw = lookup(req, context)
             if raw is None:
                 return default
-            return _convert(name, raw, target)
+            return finish(raw)
     else:
         async def extract(req: Any, context: dict[str, Any]) -> Any:
-            raw = req.path_params.get(name)
-            if raw is None:
-                raw = req.query.get(name)
+            raw = lookup(req, context)
             if raw is None:
                 raise MissingParameter(name)
-            return _convert(name, raw, target)
+            return finish(raw)
+
+    return _BodyFieldStep(extract) if source == "body" else extract
+
+
+class _BodyFieldStep:
+    """Body 字段的提取步骤：让 compile_handler 能识别它并插入共享的请求体读取。"""
+
+    __slots__ = ("extract",)
+
+    def __init__(self, extract: Extractor) -> None:
+        self.extract = extract
+
+    async def __call__(self, req: Any, context: dict[str, Any]) -> Any:
+        return await self.extract(req, context)
+
+
+def _step_body_fields(fields: list[tuple[str, ParamMarker, Any, bool, Any]]) -> Extractor:
+    """读取一次 JSON 请求体，放到 ``context["__body__"]``，供各 Body 字段的提取步骤读取。"""
+    async def extract(req: Any, context: dict[str, Any]) -> Any:
+        context["__body__"] = await req.body.json()
+        return None
 
     return extract
+
+
+def _ensure_body_reader(steps: list[tuple[str, Extractor]]) -> None:
+    """有 Body 字段但没有请求体模型时，在最前面插入一个读取请求体的步骤。"""
+    if not any(name == "__body__" for name, _ in steps):
+        steps.insert(0, ("__body__", _step_body_fields([])))
 
 
 def _step_body(model: Any) -> Extractor:
@@ -297,6 +367,21 @@ def _compile_parameter(fn_name: str, name: str, annotation: Any, default: Any) -
         if isinstance(meta, DependsMarker):
             return _step_depends(meta)
 
+    # 1b. 参数标记：作为默认值，或作为 Annotated 的 metadata。来源由标记决定，类型来自注解。
+    marker = None
+    if isinstance(default, ParamMarker):
+        marker = default
+        has_default = False  # 标记本身不是默认值；有默认值要写成 Annotated[T, Query()] = 1
+    else:
+        for meta in metadata:
+            if isinstance(meta, ParamMarker):
+                marker = meta
+                break
+    if marker is not None:
+        target = annotation if annotation is not _EMPTY else None
+        marker.bind(target)
+        return _step_param(name, target, has_default, default, marker)
+
     # 2. Request 对象
     if _is_request(annotation) or name == "req":
         return None
@@ -374,6 +459,7 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
     steps: list[tuple[str, Extractor]] = []
     has_request = False
     has_body = False
+    has_body_fields = False
 
     for param in parameters:
         name = param.name
@@ -391,8 +477,14 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
             if has_body:
                 raise SignatureError(f"handler {fn_name!r} declares more than one request body parameter")
             has_body = True
+        elif isinstance(extract, _BodyFieldStep):
+            has_body_fields = True
 
         steps.append((name, extract))
+
+    # Body 字段共享一次请求体读取：有字段而没有请求体模型时，在最前面插入读取步骤。
+    if has_body_fields and not has_body:
+        steps.insert(0, ("__body__", _step_body_fields([])))
 
     original = fn
 
@@ -405,7 +497,9 @@ def compile_handler(fn: types.FunctionType) -> types.FunctionType:
             context = _request_context()
             kwargs = {}
             for step_name, extract in steps:
-                kwargs[step_name] = await extract(req, context)
+                value = await extract(req, context)
+                if step_name != "__body__":
+                    kwargs[step_name] = value
             return await original(**kwargs)
 
     wrapper.__name__ = fn_name
@@ -444,7 +538,7 @@ def error_response(exc: BaseException) -> "Response":
 
     其他异常原样抛出。
     """
-    if isinstance(exc, HTTPError):
+    if isinstance(exc, HTTPException):
         body = exc.detail if isinstance(exc.detail, dict) else {"error": "http_error", "detail": str(exc.detail)}
         return JSONResponse(body, status_code=exc.status_code)
     if isinstance(exc, ValidationError):

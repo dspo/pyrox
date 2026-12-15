@@ -90,9 +90,10 @@ fn read_route(py: Python<'_>, route: &Bound<'_, PyAny>, config_dir: &Path) -> Py
     let methods: Vec<String> = route.getattr("methods")?.extract()?;
     let methods: Vec<http::Method> = methods.iter().filter_map(|m| m.parse().ok()).collect();
     let priority: i32 = route.getattr("priority")?.extract()?;
+    let status_code: u16 = route.getattr("status_code")?.extract()?;
     let filters = read_filters(py, &route.getattr("filters")?)?;
     let service = read_service(py, &route.getattr("service")?, config_dir)?;
-    Ok(Route { id: format!("{}#{}", paths.first().cloned().unwrap_or_default(), priority), paths, methods, priority, filters, service: Arc::new(service) })
+    Ok(Route { id: format!("{}#{}", paths.first().cloned().unwrap_or_default(), priority), paths, methods, priority, filters, service: Arc::new(service), status_code })
 }
 
 fn read_service(py: Python<'_>, service: &Bound<'_, PyAny>, config_dir: &Path) -> PyResult<Service> {

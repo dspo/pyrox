@@ -79,6 +79,7 @@ class FakeRequest:
         headers: dict[str, str] | None = None,
         body=None,
         client_ip: str | None = "203.0.113.7",
+        cookies: dict[str, str] | None = None,
     ):
         self.method = "POST"
         self.path = "/tenants/42/quota"
@@ -90,6 +91,7 @@ class FakeRequest:
         self.headers = FakeHeaders(headers)
         self.path_params = path_params or {}
         self.body = FakeBody(body) if not isinstance(body, FakeBody) else body
+        self.cookies = cookies or {}
 
 
 class QuotaBody(BaseModel):
@@ -862,3 +864,83 @@ def test_annotated_dependency_is_recognized():
 
     # 能编译通过即说明识别了 Annotated 中的依赖；未识别时会因 dict 注解无法归类而抛错。
     compile_handler(handler)
+# 参数标记：与 FastAPI 同名同形。
+# handler 定义在模块级：``from __future__ import annotations`` 下局部函数的注解是字符串，
+# 加载期无法解析局部名字，这也是业务 handler 必须定义在模块顶层的原因。
+from typing import Annotated as _Annotated  # noqa: E402
+
+from pyrox.http import Body as _Body  # noqa: E402
+from pyrox.http import Cookie as _Cookie  # noqa: E402
+from pyrox.http import Header as _Header  # noqa: E402
+from pyrox.http import Path as _Path  # noqa: E402
+from pyrox.http import Query as _Query  # noqa: E402
+
+
+async def _q_handler(page: _Annotated[int, _Query(ge=1, le=100)] = 1) -> dict:
+    return {"page": page}
+
+
+async def _p_handler(id: _Annotated[int, _Path(ge=1)]) -> dict:
+    return {"id": id}
+
+
+async def _hc_handler(
+    token: _Annotated[str | None, _Header(alias="X-Token")] = None,
+    session: _Annotated[str | None, _Cookie()] = None,
+) -> dict:
+    return {"token": token, "session": session}
+
+
+async def _b_handler(name: _Annotated[str, _Body()], count: _Annotated[int, _Body()] = 1) -> dict:
+    return {"name": name, "count": count}
+
+
+def test_query_marker_applies_constraint():
+    """Annotated[int, Query(ge=1, le=100)]：来源是查询字符串，约束在加载期编译。"""
+    from pyrox._signature import InvalidParameter, compile_handler
+
+    wrapped = compile_handler(_q_handler)
+    assert run(wrapped(FakeRequest(query={"page": "50"}))) == {"page": 50}
+    assert run(wrapped(FakeRequest())) == {"page": 1}  # 默认值
+    with pytest.raises(InvalidParameter):
+        run(wrapped(FakeRequest(query={"page": "0"})))  # ge=1
+
+
+def test_path_marker_only_reads_path():
+    """Path 标记不从查询字符串取值：同名查询参数被忽略。"""
+    from pyrox._signature import MissingParameter, compile_handler
+
+    wrapped = compile_handler(_p_handler)
+    assert run(wrapped(FakeRequest(path_params={"id": "7"}, query={"id": "99"}))) == {"id": 7}
+    with pytest.raises(MissingParameter):
+        run(wrapped(FakeRequest(query={"id": "99"})))
+
+
+def test_header_marker_alias_and_cookie_marker():
+    """Header(alias=...) 指定请求头名，名称大小写不敏感；Cookie() 按参数名取。"""
+    from pyrox._signature import compile_handler
+
+    wrapped = compile_handler(_hc_handler)
+    req = FakeRequest(headers={"x-token": "abc"}, cookies={"session": "s1"})
+    assert run(wrapped(req)) == {"token": "abc", "session": "s1"}
+    assert run(wrapped(FakeRequest())) == {"token": None, "session": None}
+
+
+def test_body_marker_reads_json_fields():
+    """Body() 按 JSON 请求体中的字段名取值；多个 Body 参数共享一次读取。"""
+    from pyrox._signature import MissingParameter, compile_handler
+
+    wrapped = compile_handler(_b_handler)
+    assert run(wrapped(FakeRequest(body={"name": "x", "count": 3}))) == {"name": "x", "count": 3}
+    assert run(wrapped(FakeRequest(body={"name": "x"}))) == {"name": "x", "count": 1}
+    with pytest.raises(MissingParameter):
+        run(wrapped(FakeRequest(body={})))
+
+
+def test_depends_and_http_exception_aliases():
+    """Depends 与 HTTPException 与 FastAPI 同名；旧名保留为别名。"""
+    from pyrox import http
+
+    assert http.Depends is http.depends
+    assert http.HTTPException is http.HTTPError
+    assert issubclass(http.HTTPException, Exception)

@@ -131,7 +131,7 @@ impl PyroxService {
 
         let resp = match &*target.upstream {
             Upstream::Remote(cluster) => self.forward(req, cluster, &path, &query).await,
-            Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params, Python::attach(|py| ctx_state.clone_ref(py))).await,
+            Upstream::Local(handler) => self.call_local(handler, req, &path, &query, path_params, Python::attach(|py| ctx_state.clone_ref(py)), route.status_code).await,
             Upstream::Static(dir) => serve_static(dir, &path).await,
         };
         let resp = run_header_filters(&filters, &ctx_state, resp).await;
@@ -199,13 +199,14 @@ impl PyroxService {
         query: &str,
         path_params: HashMap<String, String>,
         ctx_state: Py<PyDict>,
+        status_code: u16,
     ) -> Response<Body> {
         let span = tracing::info_span!(
             "pyrox.upstream.local",
             otel.kind = "client",
             otel.name = "pyrox.upstream.local"
         );
-        self.call_local_inner(local, req, path, query, path_params, ctx_state).instrument(span).await
+        self.call_local_inner(local, req, path, query, path_params, ctx_state, status_code).instrument(span).await
     }
 
     async fn call_local_inner(
@@ -216,6 +217,7 @@ impl PyroxService {
         query: &str,
         path_params: HashMap<String, String>,
         ctx_state: Py<PyDict>,
+        status_code: u16,
     ) -> Response<Body> {
         let (parts, body) = req.into_parts();
         let traceparent = crate::telemetry::current_traceparent();
@@ -293,7 +295,7 @@ impl PyroxService {
                 });
                 match json {
                     Ok(s) => Response::builder()
-                        .status(StatusCode::OK)
+                        .status(StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK))
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(s))
                         .unwrap(),

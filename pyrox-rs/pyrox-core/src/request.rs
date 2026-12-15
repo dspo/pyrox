@@ -311,11 +311,39 @@ impl Request {
         Ok(self.body.bind(py).clone().into_any())
     }
 
+    /// 解析 Cookie 头得到的 cookie；同名多个取第一个。
+    #[getter]
+    pub fn cookies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        if let Some(raw) = self.headers.get(hyper::http::header::COOKIE).and_then(|v| v.to_str().ok()) {
+            for (k, v) in parse_cookies(raw) {
+                out.set_item(k, v)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// 请求体的 Content-Type，没有时为 None。
     #[getter]
     pub fn content_type(&self) -> Option<&str> {
         self.headers.get(hyper::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
     }
+}
+
+/// 解析 Cookie 头：``a=1; b=2``，名字与值都去掉首尾空白，值两端的引号去掉。
+pub fn parse_cookies(raw: &str) -> Vec<(String, String)> {
+    raw.split(';')
+        .filter_map(|part| {
+            let (k, v) = part.split_once('=')?;
+            let k = k.trim();
+            if k.is_empty() {
+                return None;
+            }
+            let v = v.trim();
+            let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect()
 }
 
 /// 在 Rust 侧解析查询字符串，同名参数取第一个值。
@@ -336,4 +364,17 @@ pub fn parse_form<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, PyD
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::parse_cookies;
+
+    #[test]
+    fn parses_pairs_and_trims() {
+        assert_eq!(parse_cookies("a=1; b=2"), vec![("a".into(), "1".into()), ("b".into(), "2".into())]);
+        assert_eq!(parse_cookies("  s = \"x y\" "), vec![("s".into(), "x y".into())]);
+        assert!(parse_cookies("novalue; =empty").is_empty());
+        assert!(parse_cookies("").is_empty());
+    }
 }

@@ -22,6 +22,8 @@ pub struct Route {
     pub service: Arc<Service>,
     /// 挂在这条路由上的过滤器。
     pub filters: Vec<Filter>,
+    /// handler 返回字典时的默认状态码；返回 Response 对象时以对象为准。
+    pub status_code: u16,
 }
 
 /// 一个过滤器实例：Python 对象，按阶段提供方法（缺省的方法不被调用）。

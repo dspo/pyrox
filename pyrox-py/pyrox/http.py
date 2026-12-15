@@ -25,11 +25,12 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, Generic, Literal, Ty
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from pyrox._signature import (
-    Body,
     Headers,
     HTTPError,
+    HTTPException,
     Request,
     InvalidParameter,
+    ConstraintViolation,
     MissingParameter,
     ParameterError,
     SignatureError,
@@ -37,14 +38,15 @@ from pyrox._signature import (
     compile_handler,
     error_response,
 )
-from pyrox._depends import DependsMarker, T, T_co, depends, state, header, auth_subject, client_ip, trace_id  # noqa: F401
+from pyrox._params import Body, Cookie, Header, ParamMarker, Path, Query  # noqa: F401
+from pyrox._depends import Depends, DependsMarker, T, T_co, depends, state, header, auth_subject, client_ip, trace_id  # noqa: F401
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 __all__ = [
     # 请求与响应
-    "Request", "Headers", "Body", "Response", "JSONResponse", "RedirectResponse",
+    "Request", "Headers", "Response", "JSONResponse", "RedirectResponse",
     # 路由
     "get", "post", "put", "patch", "delete", "route",
     "ROUTE_ATTR",  # 装饰器挂元数据的属性名；gateway.collect_routes 据此读取
@@ -53,7 +55,10 @@ __all__ = [
     # 应用与路由
     "App", "Router", "collect_routes", "Route", "Service", "Upstream", "Node", "WeightedTarget", "GatewayConfig",
     # 依赖
+    # 参数标记与依赖：与 FastAPI 同名同形
+    "Query", "Path", "Header", "Cookie", "Body", "Depends",
     "depends", "state", "header", "auth_subject", "client_ip", "trace_id", "DependsMarker",
+    "HTTPException", "ConstraintViolation",
     # 链路追踪
     "span", "start_span", "current_trace_id", "current_span_id", "current_traceparent",
     # 错误
@@ -274,6 +279,8 @@ class Route(BaseModel):
     service: Service | None = None
     upstream: Upstream | None = None
     filters: list[Filter] = []
+    # handler 返回字典时的默认状态码（与 FastAPI 的 status_code 一致）；返回 Response 对象时以对象为准。
+    status_code: int = 200
 
     # 标记本实例是否已经完成过匿名 Service 的生成。
     #
@@ -333,40 +340,40 @@ class Route(BaseModel):
 ROUTE_ATTR = "__pyrox_route__"
 
 
-def _route(path: str, methods: list[str], filters: list[Filter], priority: int, name: str | None) -> Callable[[F], F]:
+def _route(path: str, methods: list[str], filters: list[Filter], priority: int, name: str | None, status_code: int = 200) -> Callable[[F], F]:
     def decorate(fn: F) -> F:
         if hasattr(fn, ROUTE_ATTR):
             raise TypeError(f"{fn.__name__} 已经绑定了路由，一个 handler 只能绑定一条路由")
-        setattr(fn, ROUTE_ATTR, dict(path=path, methods=methods, filters=filters, priority=priority, name=name))
+        setattr(fn, ROUTE_ATTR, dict(path=path, methods=methods, filters=filters, priority=priority, name=name, status_code=status_code))
         return fn
 
     return decorate
 
 
-def get(path: str, *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
+def get(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200) -> Callable[[F], F]:
     """GET（含 HEAD）路由。"""
-    return _route(path, ["GET"], filters or [], priority, None)
+    return _route(path, ["GET"], filters or [], priority, None, status_code)
 
 
-def post(path: str, *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
-    return _route(path, ["POST"], filters or [], priority, None)
+def post(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200) -> Callable[[F], F]:
+    return _route(path, ["POST"], filters or [], priority, None, status_code)
 
 
-def put(path: str, *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
-    return _route(path, ["PUT"], filters or [], priority, None)
+def put(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200) -> Callable[[F], F]:
+    return _route(path, ["PUT"], filters or [], priority, None, status_code)
 
 
-def patch(path: str, *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
-    return _route(path, ["PATCH"], filters or [], priority, None)
+def patch(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200) -> Callable[[F], F]:
+    return _route(path, ["PATCH"], filters or [], priority, None, status_code)
 
 
-def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
-    return _route(path, ["DELETE"], filters or [], priority, None)
+def delete(path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200) -> Callable[[F], F]:
+    return _route(path, ["DELETE"], filters or [], priority, None, status_code)
 
 
-def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0) -> Callable[[F], F]:
+def route(path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200) -> Callable[[F], F]:
     """任意方法的组合。"""
-    return _route(path, methods, filters or [], priority, None)
+    return _route(path, methods, filters or [], priority, None, status_code)
 
 
 
@@ -786,6 +793,7 @@ def collect_routes(*modules_or_objs: object) -> list[Route]:
                     methods=meta["methods"],
                     filters=meta["filters"],
                     priority=meta["priority"],
+                    status_code=meta.get("status_code", 200),
                     upstream=Upstream.local(handler=obj),
                 )
             )
@@ -824,46 +832,46 @@ class App:
                 r = r.model_copy(update={"paths": [prefix + p for p in r.paths]})
             self._routes.append(r)
 
-    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int) -> None:
+    def _add(self, fn, path: str, methods: list[str], filters: list[Filter] | None, priority: int, status_code: int = 200) -> None:
         self._routes.append(
-            Route(path=path, methods=methods, filters=[*self.filters, *(filters or [])], priority=priority, upstream=Upstream.local(handler=fn))
+            Route(path=path, methods=methods, filters=[*self.filters, *(filters or [])], priority=priority, status_code=status_code, upstream=Upstream.local(handler=fn))
         )
 
-    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+    def get(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200):
         """注册 GET（含 HEAD）路由。"""
         def deco(fn):
-            self._add(fn, path, ["GET"], filters, priority)
+            self._add(fn, path, ["GET"], filters, priority, status_code)
             return fn
         return deco
 
-    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+    def post(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200):
         def deco(fn):
-            self._add(fn, path, ["POST"], filters, priority)
+            self._add(fn, path, ["POST"], filters, priority, status_code)
             return fn
         return deco
 
-    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+    def put(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200):
         def deco(fn):
-            self._add(fn, path, ["PUT"], filters, priority)
+            self._add(fn, path, ["PUT"], filters, priority, status_code)
             return fn
         return deco
 
-    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+    def patch(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200):
         def deco(fn):
-            self._add(fn, path, ["PATCH"], filters, priority)
+            self._add(fn, path, ["PATCH"], filters, priority, status_code)
             return fn
         return deco
 
-    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0):
+    def delete(self, path: str, *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200):
         def deco(fn):
-            self._add(fn, path, ["DELETE"], filters, priority)
+            self._add(fn, path, ["DELETE"], filters, priority, status_code)
             return fn
         return deco
 
-    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0):
+    def route(self, path: str, methods: list[str], *, filters: list[Filter] | None = None, priority: int = 0, status_code: int = 200):
         """注册任意方法组合的路由。"""
         def deco(fn):
-            self._add(fn, path, methods, filters, priority)
+            self._add(fn, path, methods, filters, priority, status_code)
             return fn
         return deco
 

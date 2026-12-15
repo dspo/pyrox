@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Generic, TypeVar
 
-__all__ = ["DependsMarker", "auth_subject", "client_ip", "depends", "header", "trace_id"]
+__all__ = ["DependsMarker", "Depends", "auth_subject", "client_ip", "depends", "header", "trace_id"]
 
 
 T = TypeVar("T")
@@ -45,7 +45,17 @@ class DependsMarker(Generic[T_co]):
         return f"DependsMarker({name})"
 
 
-def depends(extractor: Extractor) -> DependsMarker[Any]:
+def Depends(extractor: Extractor) -> DependsMarker[Any]:  # noqa: N802 - 对齐 FastAPI 的命名
+    """声明依赖：``user: Annotated[User, Depends(get_user)]``。"""
+    return DependsMarker(extractor)
+
+
+# 旧名，保留兼容。
+depends = Depends
+
+
+def _legacy_depends_removed(extractor: Extractor) -> DependsMarker[Any]:  # pragma: no cover
+    raise NotImplementedError
     """通用构造：用自定义的 ``extractor(req, context)`` 提供参数值。
 
     要让类型检查器知道值的类型，在参数注解上声明：
